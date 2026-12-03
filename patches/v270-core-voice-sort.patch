@@ -1,0 +1,4270 @@
+diff --git a/data/src/commonMain/kotlin/DatabaseDao.kt b/data/src/commonMain/kotlin/DatabaseDao.kt
+index d5c4d98..1d5fb77 100644
+--- a/data/src/commonMain/kotlin/DatabaseDao.kt
++++ b/data/src/commonMain/kotlin/DatabaseDao.kt
+@@ -271,6 +271,13 @@ interface DatabaseDao {
+         favoriteAt: LocalDateTime? = if (liked == 1) now() else null,
+     )
+ 
++    /** Marks a song liked only if it is not liked already, so existing likes keep their date. */
++    @Query("UPDATE song SET liked = 1, favoriteAt = :favoriteAt WHERE videoId = :videoId AND liked = 0")
++    suspend fun markLikedIfNotLiked(
++        videoId: String,
++        favoriteAt: LocalDateTime,
++    ): Int
++
+     @Insert(onConflict = OnConflictStrategy.Companion.IGNORE)
+     suspend fun insertSong(song: SongEntity): Long
+ 
+@@ -699,6 +706,13 @@ interface DatabaseDao {
+         id: Long,
+     )
+ 
++    /**
++     * Title lookup for the personal bucket playlists. `ORDER BY id ASC LIMIT 1` picks the oldest
++     * when a playlist title exists more than once, which keeps the sorter anchored to one row.
++     */
++    @Query("SELECT * FROM local_playlist WHERE title = :title ORDER BY id ASC LIMIT 1")
++    suspend fun getLocalPlaylistByTitle(title: String): LocalPlaylistEntity?
++
+     @Query("UPDATE local_playlist SET thumbnail = :thumbnail WHERE id = :id")
+     suspend fun updateLocalPlaylistThumbnail(
+         thumbnail: String,
+@@ -848,6 +862,19 @@ interface DatabaseDao {
+         localPlaylistId: Long,
+     ): PairSongLocalPlaylist?
+ 
++    /** Nullable twin of [getPlaylistPairOfSong] - absence of a pair is the expected case here. */
++    @Query("SELECT * FROM pair_song_local_playlist WHERE songId = :videoId AND playlistId = :localPlaylistId LIMIT 1")
++    suspend fun findPlaylistPairOfSongNullable(
++        videoId: String,
++        localPlaylistId: Long,
++    ): PairSongLocalPlaylist?
++
++    @Query("DELETE FROM pair_song_local_playlist WHERE playlistId = :localPlaylistId AND songId = :videoId")
++    suspend fun deletePairSongFromPlaylist(
++        localPlaylistId: Long,
++        videoId: String,
++    )
++
+     @Query("SELECT * FROM pair_song_local_playlist WHERE playlistId = :playlistId ORDER BY position ASC LIMIT :limit OFFSET :offset")
+     suspend fun getPlaylistPairSong(
+         playlistId: Long,
+diff --git a/data/src/commonMain/kotlin/com/maxrave/data/dataStore/DataStoreManagerImpl.kt b/data/src/commonMain/kotlin/com/maxrave/data/dataStore/DataStoreManagerImpl.kt
+index 9befde3..d6dde66 100644
+--- a/data/src/commonMain/kotlin/com/maxrave/data/dataStore/DataStoreManagerImpl.kt
++++ b/data/src/commonMain/kotlin/com/maxrave/data/dataStore/DataStoreManagerImpl.kt
+@@ -1524,6 +1524,32 @@ internal class DataStoreManagerImpl(
+         }
+     }
+ 
++    override val likedSortArtistRules: Flow<String?> =
++        settingsDataStore.data.map { preferences ->
++            preferences[LIKED_SORT_ARTIST_RULES]
++        }
++
++    override suspend fun setLikedSortArtistRules(rulesJson: String?) {
++        withContext(Dispatchers.IO) {
++            settingsDataStore.edit { settings ->
++                if (rulesJson == null) settings.remove(LIKED_SORT_ARTIST_RULES) else settings[LIKED_SORT_ARTIST_RULES] = rulesJson
++            }
++        }
++    }
++
++    override val likedSortSongOverrides: Flow<String?> =
++        settingsDataStore.data.map { preferences ->
++            preferences[LIKED_SORT_SONG_OVERRIDES]
++        }
++
++    override suspend fun setLikedSortSongOverrides(overridesJson: String?) {
++        withContext(Dispatchers.IO) {
++            settingsDataStore.edit { settings ->
++                if (overridesJson == null) settings.remove(LIKED_SORT_SONG_OVERRIDES) else settings[LIKED_SORT_SONG_OVERRIDES] = overridesJson
++            }
++        }
++    }
++
+     // Defaults to FALSE for the same reason as autoDownloadLikedSongs.
+     override val smartDownloadsEnabled: Flow<String> =
+         settingsDataStore.data.map { preferences ->
+@@ -1911,6 +1937,8 @@ internal class DataStoreManagerImpl(
+         val CROSSFADE_DJ_MODE = stringPreferencesKey("crossfade_dj_mode")
+         val CROSSFADE_SKIP_ALBUM = stringPreferencesKey("crossfade_skip_album")
+         val AUTO_DOWNLOAD_LIKED_SONGS = stringPreferencesKey("auto_download_liked_songs")
++        val LIKED_SORT_ARTIST_RULES = stringPreferencesKey("liked_sort_artist_rules")
++        val LIKED_SORT_SONG_OVERRIDES = stringPreferencesKey("liked_sort_song_overrides")
+         val SMART_DOWNLOADS_ENABLED = stringPreferencesKey("smart_downloads_enabled")
+         val SMART_DOWNLOADS_COUNT = intPreferencesKey("smart_downloads_count")
+         val SMART_DOWNLOADS_LAST_RUN = longPreferencesKey("smart_downloads_last_run")
+diff --git a/data/src/commonMain/kotlin/com/maxrave/data/db/datasource/LocalDataSource.kt b/data/src/commonMain/kotlin/com/maxrave/data/db/datasource/LocalDataSource.kt
+index 1087113..7620084 100644
+--- a/data/src/commonMain/kotlin/com/maxrave/data/db/datasource/LocalDataSource.kt
++++ b/data/src/commonMain/kotlin/com/maxrave/data/db/datasource/LocalDataSource.kt
+@@ -243,6 +243,11 @@ internal class LocalDataSource(
+      */
+     suspend fun insertSongs(songs: List<SongEntity>) = databaseDao.insertSongs(songs)
+ 
++    suspend fun markLikedIfNotLiked(
++        videoId: String,
++        favoriteAt: kotlinx.datetime.LocalDateTime,
++    ) = databaseDao.markLikedIfNotLiked(videoId, favoriteAt)
++
+     suspend fun updateThumbnailsSongEntity(
+         thumbnail: String,
+         videoId: String,
+@@ -434,6 +439,8 @@ internal class LocalDataSource(
+ 
+     suspend fun getLocalPlaylist(id: Long) = databaseDao.getLocalPlaylist(id)
+ 
++    suspend fun getLocalPlaylistByTitle(title: String) = databaseDao.getLocalPlaylistByTitle(title)
++
+     // Every new playlist gets its library-sync identity at birth; see LocalPlaylistEntity.syncId.
+     suspend fun insertLocalPlaylist(localPlaylist: LocalPlaylistEntity): Long {
+         val id = databaseDao.insertLocalPlaylist(localPlaylist.withSyncId())
+@@ -577,6 +584,16 @@ internal class LocalDataSource(
+         youtubePlaylistId: String,
+     ) = databaseDao.deleteSetVideoId(videoId, youtubePlaylistId)
+ 
++    suspend fun findPlaylistPairOfSongNullable(
++        videoId: String,
++        localPlaylistId: Long,
++    ) = databaseDao.findPlaylistPairOfSongNullable(videoId, localPlaylistId)
++
++    suspend fun deletePairSongFromPlaylist(
++        localPlaylistId: Long,
++        videoId: String,
++    ) = databaseDao.deletePairSongFromPlaylist(localPlaylistId, videoId)
++
+     suspend fun insertPairSongLocalPlaylist(pairSongLocalPlaylist: PairSongLocalPlaylist) {
+         databaseDao.insertPairSongLocalPlaylist(pairSongLocalPlaylist)
+         syncRecorder.playlistTrack(pairSongLocalPlaylist.playlistId, pairSongLocalPlaylist.songId, inPlaylist = true)
+diff --git a/data/src/commonMain/kotlin/com/maxrave/data/di/RepositoryModule.kt b/data/src/commonMain/kotlin/com/maxrave/data/di/RepositoryModule.kt
+index 1fcea31..49c1806 100644
+--- a/data/src/commonMain/kotlin/com/maxrave/data/di/RepositoryModule.kt
++++ b/data/src/commonMain/kotlin/com/maxrave/data/di/RepositoryModule.kt
+@@ -89,7 +89,7 @@ val repositoryModule =
+         }
+ 
+         single<ImportRepository>(createdAtStart = true) {
+-            ImportRepositoryImpl(get())
++            ImportRepositoryImpl(get(), get())
+         }
+ 
+         single<LocalPlaylistRepository>(createdAtStart = true) {
+diff --git a/data/src/commonMain/kotlin/com/maxrave/data/parser/search/VideoResultParser.kt b/data/src/commonMain/kotlin/com/maxrave/data/parser/search/VideoResultParser.kt
+index 0a8206e..9b9b0ce 100644
+--- a/data/src/commonMain/kotlin/com/maxrave/data/parser/search/VideoResultParser.kt
++++ b/data/src/commonMain/kotlin/com/maxrave/data/parser/search/VideoResultParser.kt
+@@ -28,7 +28,7 @@ internal fun parseSearchVideo(result: SearchResult): ArrayList<VideosResult> {
+                 title = song.title,
+                 videoId = song.id,
+                 videoType = song.musicVideoType,
+-                views = null,
++                views = song.views,
+                 year = "",
+             ),
+         )
+diff --git a/data/src/commonMain/kotlin/com/maxrave/data/repository/ImportRepositoryImpl.kt b/data/src/commonMain/kotlin/com/maxrave/data/repository/ImportRepositoryImpl.kt
+index 3849d23..ed35e5a 100644
+--- a/data/src/commonMain/kotlin/com/maxrave/data/repository/ImportRepositoryImpl.kt
++++ b/data/src/commonMain/kotlin/com/maxrave/data/repository/ImportRepositoryImpl.kt
+@@ -1,3 +1,5 @@
++@file:OptIn(kotlin.time.ExperimentalTime::class)
++
+ package com.maxrave.data.repository
+ 
+ import com.maxrave.data.db.datasource.LocalDataSource
+@@ -8,6 +10,7 @@ import com.maxrave.domain.data.model.importdata.ImportPlaylist
+ import com.maxrave.domain.data.model.importdata.ImportResult
+ import com.maxrave.domain.data.model.importdata.ImportSong
+ import com.maxrave.domain.repository.ImportProgress
++import com.maxrave.domain.manager.DataStoreManager
+ import com.maxrave.domain.repository.ImportRepository
+ import com.maxrave.domain.utils.MusicVideoType
+ import com.maxrave.logger.Logger
+@@ -16,6 +19,11 @@ import kotlinx.coroutines.IO
+ import kotlinx.coroutines.flow.Flow
+ import kotlinx.coroutines.flow.flow
+ import kotlinx.coroutines.flow.flowOn
++import kotlinx.datetime.TimeZone
++import kotlinx.datetime.toLocalDateTime
++import kotlin.time.Clock
++import kotlin.time.Duration.Companion.seconds
++import kotlinx.serialization.encodeToString
+ import kotlinx.serialization.json.Json
+ 
+ private const val TAG = "ImportRepositoryImpl"
+@@ -30,6 +38,7 @@ private const val SONG_BATCH_SIZE = 500
+ 
+ internal class ImportRepositoryImpl(
+     private val localDataSource: LocalDataSource,
++    private val dataStoreManager: DataStoreManager,
+ ) : ImportRepository {
+     /**
+      * Same posture as the Room converters: unknown keys are dropped rather than rejected, so a file
+@@ -55,10 +64,21 @@ internal class ImportRepositoryImpl(
+                         return@flow
+                     }
+ 
++            // Personal bucket rules ride along with an import (a rules-only file is a valid way to
++            // deliver them). A file without them keeps what is already stored rather than wiping it.
++            runCatching {
++                if (data.artistRules.isNotEmpty()) {
++                    dataStoreManager.setLikedSortArtistRules(jsonFormat.encodeToString(data.artistRules))
++                }
++                if (data.songOverrides.isNotEmpty()) {
++                    dataStoreManager.setLikedSortSongOverrides(jsonFormat.encodeToString(data.songOverrides))
++                }
++            }.onFailure { Logger.e(TAG, "import: could not store liked-sort rules - ${it.message}") }
++
+             // A file that parses but carries nothing is almost always the wrong file: with unknown
+             // keys ignored, any JSON object decodes into an empty ImportData. Reporting that as an
+             // error beats reporting a successful import of zero songs.
+-            if (data.songs.isEmpty() && data.playlists.isEmpty()) {
++            if (data.songs.isEmpty() && data.playlists.isEmpty() && data.artistRules.isEmpty() && data.songOverrides.isEmpty()) {
+                 Logger.e(TAG, "import: file has no songs and no playlists")
+                 emit(ImportProgress.Error(invalidFileMessage))
+                 return@flow
+@@ -71,6 +91,16 @@ internal class ImportRepositoryImpl(
+                 var written = 0
+                 data.songs.chunked(SONG_BATCH_SIZE).forEach { chunk ->
+                     localDataSource.insertSongs(chunk.map { it.toSongEntity() })
++                    // Explicit like (never a toggle): works for new rows and rows that already
++                    // existed unliked. Rows that are already liked are left untouched.
++                    val base = Clock.System.now()
++                    chunk.filter { it.liked }.forEach { song ->
++                        val rank = (song.likedRank ?: 0).coerceIn(0, 100000)
++                        val at =
++                            (base - rank.seconds)
++                                .toLocalDateTime(TimeZone.currentSystemDefault())
++                        localDataSource.markLikedIfNotLiked(song.videoId, at)
++                    }
+                     written += chunk.size
+                     emit(ImportProgress.Importing(processed = written, total = total))
+                 }
+diff --git a/data/src/commonMain/kotlin/com/maxrave/data/repository/LikedSongSorter.kt b/data/src/commonMain/kotlin/com/maxrave/data/repository/LikedSongSorter.kt
+new file mode 100644
+index 0000000..d10c5f1
+--- /dev/null
++++ b/data/src/commonMain/kotlin/com/maxrave/data/repository/LikedSongSorter.kt
+@@ -0,0 +1,153 @@
++package com.maxrave.data.repository
++
++import com.maxrave.data.db.datasource.LocalDataSource
++import com.maxrave.domain.data.entities.LocalPlaylistEntity
++import com.maxrave.domain.data.entities.PairSongLocalPlaylist
++import com.maxrave.domain.data.entities.SongEntity
++import com.maxrave.domain.data.model.librarysort.LikedBucket
++import com.maxrave.domain.data.model.librarysort.LikedSortResult
++import com.maxrave.domain.data.model.librarysort.LikedSortRules
++import com.maxrave.domain.data.model.librarysort.LikedSongClassifier
++import kotlinx.serialization.json.Json
++
++/**
++ * Files liked songs into the three personal bucket playlists (Phonk / English / Hindi). The
++ * playlists are plain local playlists and are never pushed to YouTube; a song already sitting in
++ * any of the three is never re-added or moved, so the sort is safe to re-run.
++ */
++internal class LikedSongSorter(
++    private val localDataSource: LocalDataSource,
++    private val removeOnUnlike: Boolean = DEFAULT_REMOVE_ON_UNLIKE,
++    private val loadRules: suspend () -> LikedSortRules,
++) {
++    /** Sorts one freshly liked song. No-op when the song row is gone or already bucketed. */
++    suspend fun onLiked(videoId: String): LikedBucket? {
++        val song = localDataSource.getSong(videoId) ?: return null
++        val rules = loadRules()
++        val bucket = bucketFor(song, rules)
++        val playlistId = ensureBucketPlaylistId(bucket)?.first ?: return null
++        addToBucketPlaylist(playlistId, song.videoId)
++        return bucket
++    }
++
++    /** Pulls an unliked song back out of the buckets, only when removal on unlike is enabled. */
++    suspend fun onUnliked(videoId: String) {
++        if (!removeOnUnlike) return
++        for (bucket in LikedBucket.entries) {
++            val playlist = localDataSource.getLocalPlaylistByTitle(bucket.playlistTitle) ?: continue
++            localDataSource.findPlaylistPairOfSongNullable(videoId, playlist.id) ?: continue
++            localDataSource.deletePairSongFromPlaylist(playlist.id, videoId)
++            localDataSource.updateLocalPlaylistTracks(playlist.tracks.orEmpty() - videoId, playlist.id)
++        }
++    }
++
++    /** The one-time pass over the whole liked list, paged so a large library never loads at once. */
++    suspend fun sortAllLiked(): LikedSortResult {
++        val rules = loadRules()
++        val playlistIds = mutableMapOf<LikedBucket, Long>()
++        var playlistsCreated = 0
++        for (bucket in LikedBucket.entries) {
++            val (id, createdHere) = ensureBucketPlaylistId(bucket) ?: continue
++            playlistIds[bucket] = id
++            if (createdHere) playlistsCreated++
++        }
++        var songsAdded = 0
++        var alreadyInPlaylist = 0
++        var phonkAdded = 0
++        var englishAdded = 0
++        var hindiAdded = 0
++        var offset = 0
++        while (true) {
++            val songs = localDataSource.getLikedSongs(PAGE_SIZE, offset)
++            if (songs.isEmpty()) break
++            offset += songs.size
++            for (song in songs) {
++                if (playlistIds.values.any { localDataSource.findPlaylistPairOfSongNullable(song.videoId, it) != null }) {
++                    alreadyInPlaylist++
++                    continue
++                }
++                val bucket = bucketFor(song, rules)
++                val playlistId = playlistIds[bucket] ?: continue
++                if (addToBucketPlaylist(playlistId, song.videoId)) {
++                    songsAdded++
++                    when (bucket) {
++                        LikedBucket.PHONK -> phonkAdded++
++                        LikedBucket.ENGLISH -> englishAdded++
++                        LikedBucket.HINDI -> hindiAdded++
++                    }
++                }
++            }
++        }
++        return LikedSortResult(
++            playlistsCreated = playlistsCreated,
++            songsAdded = songsAdded,
++            alreadyInPlaylist = alreadyInPlaylist,
++            phonkAdded = phonkAdded,
++            englishAdded = englishAdded,
++            hindiAdded = hindiAdded,
++        )
++    }
++
++    private fun bucketFor(
++        song: SongEntity,
++        rules: LikedSortRules,
++    ): LikedBucket =
++        LikedSongClassifier.bucketFor(
++            videoId = song.videoId,
++            title = song.title,
++            albumName = song.albumName,
++            artistNames = song.artistName.orEmpty(),
++            rules = rules,
++        )
++
++    /** @return the playlist id and whether this call created it, or null when both failed. */
++    private suspend fun ensureBucketPlaylistId(bucket: LikedBucket): Pair<Long, Boolean>? {
++        localDataSource.getLocalPlaylistByTitle(bucket.playlistTitle)?.let { return it.id to false }
++        val newId =
++            localDataSource.insertLocalPlaylist(
++                LocalPlaylistEntity(title = bucket.playlistTitle, tracks = emptyList()),
++            )
++        if (newId != -1L) return newId to true
++        // IGNORE dropped the row (a same-title playlist raced in); re-read it.
++        return localDataSource.getLocalPlaylistByTitle(bucket.playlistTitle)?.let { it.id to false }
++    }
++
++    /** @return true when the song was appended, false when it was already there (or went missing). */
++    private suspend fun addToBucketPlaylist(
++        playlistId: Long,
++        videoId: String,
++    ): Boolean {
++        if (localDataSource.findPlaylistPairOfSongNullable(videoId, playlistId) != null) return false
++        val playlist = localDataSource.getLocalPlaylist(playlistId) ?: return false
++        val nextPosition = playlist.tracks?.size ?: 0
++        localDataSource.insertPairSongLocalPlaylist(
++            PairSongLocalPlaylist(
++                playlistId = playlistId,
++                songId = videoId,
++                position = nextPosition,
++            ),
++        )
++        localDataSource.updateLocalPlaylistTracks(playlist.tracks.orEmpty() + videoId, playlistId)
++        return true
++    }
++
++    companion object {
++        /**
++         * Whether unliking a song also pulls it out of the three managed bucket playlists
++         * (manual playlists, downloads and song rows are untouched). Both directions stay
++         * implemented; the constant is the owner call and flips in one place. Owner answer:
++         * removal ON (confirmed Nov 19, 2026).
++         */
++        const val DEFAULT_REMOVE_ON_UNLIKE = true
++
++        private const val PAGE_SIZE = 100
++    }
++}
++
++private val likedSortRulesJson = Json { ignoreUnknownKeys = true }
++
++/** Decodes one stored rules object; an unreadable or absent value means no rules. */
++internal fun decodeLikedSortRules(raw: String?): Map<String, String> =
++    raw
++        ?.let { runCatching { likedSortRulesJson.decodeFromString<Map<String, String>>(it) }.getOrNull() }
++        .orEmpty()
+diff --git a/data/src/commonMain/kotlin/com/maxrave/data/repository/SongRepositoryImpl.kt b/data/src/commonMain/kotlin/com/maxrave/data/repository/SongRepositoryImpl.kt
+index 172aef4..eccd934 100644
+--- a/data/src/commonMain/kotlin/com/maxrave/data/repository/SongRepositoryImpl.kt
++++ b/data/src/commonMain/kotlin/com/maxrave/data/repository/SongRepositoryImpl.kt
+@@ -11,6 +11,8 @@ import com.maxrave.data.mapping.toWatchEndpoint
+ import com.maxrave.domain.data.entities.QueueEntity
+ import com.maxrave.domain.data.entities.DownloadState
+ import com.maxrave.domain.data.entities.SongEntity
++import com.maxrave.domain.data.model.librarysort.LikedSortResult
++import com.maxrave.domain.data.model.librarysort.LikedSortRules
+ import com.maxrave.domain.data.entities.SongInfoEntity
+ import com.maxrave.domain.data.entities.analytics.query.SongPlaySample
+ import com.maxrave.domain.data.model.browse.album.Track
+@@ -63,6 +65,18 @@ internal class SongRepositoryImpl(
+     private val localDataSource: LocalDataSource,
+     private val youTube: YouTube,
+ ) : SongRepository {
++    private val likedSongSorter by lazy {
++        LikedSongSorter(localDataSource) {
++            LikedSortRules(
++                artistRules = decodeLikedSortRules(dataStoreManager.likedSortArtistRules.first()),
++                songOverrides = decodeLikedSortRules(dataStoreManager.likedSortSongOverrides.first()),
++            )
++        }
++    }
++
++    override suspend fun sortAllLikedSongsIntoBuckets(): LikedSortResult =
++        withContext(Dispatchers.IO) { likedSongSorter.sortAllLiked() }
++
+     override fun getAllSongs(limit: Int): Flow<List<SongEntity>> =
+         flow {
+             emit(localDataSource.getAllSongs(limit))
+@@ -341,6 +355,13 @@ internal class SongRepositoryImpl(
+         likeStatus: Int,
+     ) = withContext(Dispatchers.Main) {
+         localDataSource.updateLiked(likeStatus, videoId)
++        if (likeStatus == 1) {
++            runCatching { likedSongSorter.onLiked(videoId) }
++                .onFailure { Logger.w(TAG, "Bucket sort on like failed for $videoId: ${it.message}") }
++        } else {
++            runCatching { likedSongSorter.onUnliked(videoId) }
++                .onFailure { Logger.w(TAG, "Bucket removal on unlike failed for $videoId: ${it.message}") }
++        }
+         if (likeStatus == 1 && dataStoreManager.autoDownloadLikedSongs.first() == TRUE) {
+             val song = localDataSource.getSong(videoId)
+             if (song != null && song.downloadState != DownloadState.STATE_DOWNLOADED) {
+diff --git a/data/src/jvmTest/kotlin/com/maxrave/data/repository/ImportLikedRegressionTest.kt b/data/src/jvmTest/kotlin/com/maxrave/data/repository/ImportLikedRegressionTest.kt
+new file mode 100644
+index 0000000..f80eea3
+--- /dev/null
++++ b/data/src/jvmTest/kotlin/com/maxrave/data/repository/ImportLikedRegressionTest.kt
+@@ -0,0 +1,217 @@
++@file:OptIn(kotlin.time.ExperimentalTime::class)
++
++package com.maxrave.data.repository
++
++import DatabaseDao
++import androidx.room.Room
++import androidx.sqlite.driver.bundled.BundledSQLiteDriver
++import com.maxrave.data.db.Converters
++import com.maxrave.data.db.MusicDatabase
++import com.maxrave.data.db.datasource.LocalDataSource
++import com.maxrave.domain.data.entities.SongEntity
++import com.maxrave.domain.manager.DataStoreManager
++import com.maxrave.domain.repository.ImportProgress
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.flow.toList
++import kotlinx.coroutines.runBlocking
++import kotlinx.datetime.LocalDateTime
++import kotlin.test.AfterTest
++import kotlin.test.BeforeTest
++import kotlin.test.Test
++import kotlin.test.assertEquals
++import kotlin.test.assertFalse
++import kotlin.test.assertNotNull
++import kotlin.test.assertNull
++import kotlin.test.assertTrue
++
++/**
++ * Regression tests for the liked-import path. Nothing is mocked: the real [ImportRepositoryImpl],
++ * the real [LocalDataSource], the real Room DAO and the real [MusicDatabase] schema, on an
++ * in-memory SQLite database (bundled driver, desktop JVM). Android itself is not exercised.
++ */
++class ImportLikedRegressionTest {
++    private lateinit var db: MusicDatabase
++    private lateinit var dao: DatabaseDao
++    private lateinit var repo: ImportRepositoryImpl
++    private lateinit var sortRulesStore: MutableMap<String, String?>
++
++    /** Records the liked-sort rules the importer stores; every other call is unexpected here. */
++    private fun recordingDataStoreManager(store: MutableMap<String, String?>): DataStoreManager =
++        java.lang.reflect.Proxy.newProxyInstance(
++            DataStoreManager::class.java.classLoader,
++            arrayOf(DataStoreManager::class.java),
++        ) { _, method, args ->
++            when (method.name) {
++                "setLikedSortArtistRules" -> {
++                    store["artistRules"] = args?.get(0) as String?
++                    Unit
++                }
++                "setLikedSortSongOverrides" -> {
++                    store["songOverrides"] = args?.get(0) as String?
++                    Unit
++                }
++                else -> throw UnsupportedOperationException("unexpected call: ${method.name}")
++            }
++        } as DataStoreManager
++
++    @BeforeTest
++    fun setUp() {
++        db =
++            Room
++                .inMemoryDatabaseBuilder<MusicDatabase>()
++                .addTypeConverter(Converters())
++                .setDriver(BundledSQLiteDriver())
++                .setQueryCoroutineContext(Dispatchers.IO)
++                .build()
++        dao = db.getDatabaseDao()
++        sortRulesStore = mutableMapOf()
++        repo = ImportRepositoryImpl(LocalDataSource(dao, db), recordingDataStoreManager(sortRulesStore))
++    }
++
++    @AfterTest
++    fun tearDown() {
++        db.close()
++    }
++
++    private fun song(
++        id: String,
++        liked: Boolean,
++        favoriteAt: LocalDateTime? = null,
++        title: String = "orig $id",
++        plays: Long = 0,
++    ) = SongEntity(
++        videoId = id,
++        duration = "3:00",
++        durationSeconds = 180,
++        isAvailable = true,
++        isExplicit = false,
++        likeStatus = "",
++        title = title,
++        videoType = "",
++        category = null,
++        resultType = null,
++        liked = liked,
++        totalPlayTime = plays,
++        favoriteAt = favoriteAt,
++    )
++
++    private fun pack(
++        vararg entries: Triple<String, Boolean, Int?>,
++        title: String = "pack title",
++        playlists: String = "[]",
++    ): String {
++        val songs =
++            entries.joinToString(",") { (id, liked, rank) ->
++                val r = if (rank == null) "" else ""","likedRank":$rank"""
++                """{"videoId":"$id","title":"$title $id","artistName":["A"],"duration":"2:00","durationSeconds":120,"liked":$liked$r}"""
++            }
++        return """{"songs":[$songs],"playlists":$playlists}"""
++    }
++
++    private fun run(json: String): List<ImportProgress> = runBlocking { repo.import(json, "invalid").toList() }
++
++    private fun assertSuccess(p: List<ImportProgress>) = assertTrue(p.last() is ImportProgress.Success, "last=${p.last()}")
++
++    @Test
++    fun newRowIsLikedWithFavoriteAtAndKeepsRankOrder() {
++        assertSuccess(run(pack(Triple("n1", true, 0), Triple("n2", true, 5))))
++        runBlocking {
++            val a = dao.getSong("n1")!!
++            val b = dao.getSong("n2")!!
++            assertTrue(a.liked)
++            assertTrue(b.liked)
++            assertNotNull(a.favoriteAt)
++            assertNotNull(b.favoriteAt)
++            assertTrue(a.favoriteAt!! > b.favoriteAt!!, "rank 0 must be newer than rank 5")
++        }
++    }
++
++    @Test
++    fun existingUnlikedRowBecomesLikedAndKeepsItsOtherData() {
++        runBlocking { dao.insertSong(song("e1", liked = false, title = "mine", plays = 42)) }
++        assertSuccess(run(pack(Triple("e1", true, 0))))
++        runBlocking {
++            val s = dao.getSong("e1")!!
++            assertTrue(s.liked)
++            assertNotNull(s.favoriteAt)
++            assertEquals("mine", s.title)
++            assertEquals(42L, s.totalPlayTime)
++        }
++    }
++
++    @Test
++    fun existingLikedRowIsPreservedIncludingFavoriteAtAndMetadata() {
++        val old = LocalDateTime(2020, 1, 2, 3, 4, 5)
++        runBlocking { dao.insertSong(song("l1", liked = true, favoriteAt = old, title = "keep me", plays = 7)) }
++        assertSuccess(run(pack(Triple("l1", true, 0))))
++        runBlocking {
++            val s = dao.getSong("l1")!!
++            assertTrue(s.liked)
++            assertEquals(old, s.favoriteAt)
++            assertEquals("keep me", s.title)
++            assertEquals(7L, s.totalPlayTime)
++        }
++    }
++
++    @Test
++    fun likedSongNotInThePackIsNeverUnliked() {
++        val old = LocalDateTime(2021, 5, 6, 7, 8, 9)
++        runBlocking { dao.insertSong(song("o1", liked = true, favoriteAt = old)) }
++        assertSuccess(run(pack(Triple("n1", true, 0))))
++        runBlocking {
++            val s = dao.getSong("o1")!!
++            assertTrue(s.liked)
++            assertEquals(old, s.favoriteAt)
++        }
++    }
++
++    @Test
++    fun songWithoutLikedFlagStaysUnlikedAndExistingUnlikedStaysUnliked() {
++        runBlocking { dao.insertSong(song("u1", liked = false)) }
++        assertSuccess(run(pack(Triple("u1", false, null), Triple("u2", false, null))))
++        runBlocking {
++            assertFalse(dao.getSong("u1")!!.liked)
++            assertFalse(dao.getSong("u2")!!.liked)
++        }
++    }
++
++    @Test
++    fun secondImportIsIdempotent() {
++        val json = pack(Triple("a", true, 0), Triple("b", true, 1))
++        assertSuccess(run(json))
++        val first = runBlocking { listOf(dao.getSong("a")!!, dao.getSong("b")!!) }
++        assertSuccess(run(json))
++        runBlocking {
++            val second = listOf(dao.getSong("a")!!, dao.getSong("b")!!)
++            assertEquals(first.map { it.favoriteAt }, second.map { it.favoriteAt })
++            assertTrue(second.all { it.liked })
++        }
++    }
++
++    @Test
++    fun emptyPlaylistsCreateNoPlaylistAndNoDatabaseReplace() {
++        runBlocking { dao.insertSong(song("keep", liked = false)) }
++        assertSuccess(run(pack(Triple("n1", true, 0))))
++        runBlocking {
++            assertTrue(dao.getAllLocalPlaylists(100, 0).isEmpty())
++            assertNotNull(dao.getSong("keep"))
++            assertNull(dao.getSong("missing"))
++        }
++    }
++
++    @Test
++    fun rulesOnlyFileStoresRulesAndSucceeds() {
++        val json = """{"songs":[],"playlists":[],"artistRules":{"Akon":"english"},"songOverrides":{"v1":"phonk"}}"""
++        assertSuccess(run(json))
++        assertEquals("{\"Akon\":\"english\"}", sortRulesStore["artistRules"])
++        assertEquals("{\"v1\":\"phonk\"}", sortRulesStore["songOverrides"])
++    }
++
++    @Test
++    fun fileWithoutRulesLeavesStoredRulesUntouched() {
++        sortRulesStore["artistRules"] = "{\"Akon\":\"english\"}"
++        assertSuccess(run(pack(Triple("n1", true, 0))))
++        assertEquals("{\"Akon\":\"english\"}", sortRulesStore["artistRules"])
++        assertEquals(null, sortRulesStore["songOverrides"])
++    }
++}
+diff --git a/data/src/jvmTest/kotlin/com/maxrave/data/repository/LikedSongClassifierTest.kt b/data/src/jvmTest/kotlin/com/maxrave/data/repository/LikedSongClassifierTest.kt
+new file mode 100644
+index 0000000..096f40f
+--- /dev/null
++++ b/data/src/jvmTest/kotlin/com/maxrave/data/repository/LikedSongClassifierTest.kt
+@@ -0,0 +1,70 @@
++package com.maxrave.data.repository
++
++import com.maxrave.domain.data.model.librarysort.LikedBucket
++import com.maxrave.domain.data.model.librarysort.LikedSortRules
++import com.maxrave.domain.data.model.librarysort.LikedSongClassifier
++import kotlin.test.Test
++import kotlin.test.assertEquals
++
++/**
++ * Pure classifier tests - no database. The contract being pinned: overrides win, artist rules
++ * beat title tokens, word-boundary phonk tokens only fire on self-labelling titles, and anything
++ * unresolved falls through to Hindi.
++ */
++class LikedSongClassifierTest {
++    private fun classify(
++        videoId: String = "v1",
++        title: String,
++        albumName: String? = null,
++        artists: List<String> = emptyList(),
++        rules: LikedSortRules = LikedSortRules(),
++    ) = LikedSongClassifier.bucketFor(videoId, title, albumName, artists, rules)
++
++    @Test
++    fun songOverrideWinsOverArtistAndToken() {
++        val rules =
++            LikedSortRules(
++                artistRules = mapOf("Akon" to "english"),
++                songOverrides = mapOf("v1" to "phonk"),
++            )
++        assertEquals(LikedBucket.PHONK, classify(title = "ordinary", artists = listOf("Akon"), rules = rules))
++    }
++
++    @Test
++    fun artistRuleBeatsPhonkTokenInTitle() {
++        val rules = LikedSortRules(artistRules = mapOf("Mark Ronson" to "english"))
++        assertEquals(LikedBucket.ENGLISH, classify(title = "Uptown Funk", artists = listOf("Mark Ronson"), rules = rules))
++    }
++
++    @Test
++    fun firstCreditedArtistWithARuleDecides() {
++        val rules = LikedSortRules(artistRules = mapOf("Vishal-Shekhar" to "hindi", "Akon" to "english"))
++        assertEquals(
++            LikedBucket.HINDI,
++            classify(title = "Chammak Challo", artists = listOf("Vishal-Shekhar", "Akon", "Hamsika Iyer"), rules = rules),
++        )
++    }
++
++    @Test
++    fun unknownArtistWithPhonkTokenGoesPhonk() {
++        assertEquals(LikedBucket.PHONK, classify(title = "MONTAGEM X", artists = listOf("DJ Unknown")))
++        assertEquals(LikedBucket.PHONK, classify(title = "Slide da Treme Melódica v2", albumName = "Funk Automotivo"))
++    }
++
++    @Test
++    fun wordBoundariesKeepFunkytownOutOfPhonk() {
++        assertEquals(LikedBucket.HINDI, classify(title = "Funkytown", artists = listOf("Lipps Inc.")))
++    }
++
++    @Test
++    fun unknownEverythingFallsThroughToHindi() {
++        assertEquals(LikedBucket.HINDI, classify(title = "Aankhein Khuli", artists = listOf("Lata Mangeshkar")))
++        assertEquals(LikedBucket.HINDI, classify(title = "Gasolina", artists = listOf("Daddy Yankee")))
++    }
++
++    @Test
++    fun unrecognizedRuleValuesAreIgnored() {
++        val rules = LikedSortRules(artistRules = mapOf("BTS" to "kpop"), songOverrides = mapOf("v1" to "lofi"))
++        assertEquals(LikedBucket.HINDI, classify(title = "Dynamite", artists = listOf("BTS"), rules = rules))
++    }
++}
+diff --git a/data/src/jvmTest/kotlin/com/maxrave/data/repository/LikedSongSorterTest.kt b/data/src/jvmTest/kotlin/com/maxrave/data/repository/LikedSongSorterTest.kt
+new file mode 100644
+index 0000000..08adf93
+--- /dev/null
++++ b/data/src/jvmTest/kotlin/com/maxrave/data/repository/LikedSongSorterTest.kt
+@@ -0,0 +1,183 @@
++package com.maxrave.data.repository
++
++import DatabaseDao
++import androidx.room.Room
++import androidx.sqlite.driver.bundled.BundledSQLiteDriver
++import com.maxrave.data.db.Converters
++import com.maxrave.data.db.MusicDatabase
++import com.maxrave.data.db.datasource.LocalDataSource
++import com.maxrave.domain.data.entities.SongEntity
++import com.maxrave.domain.data.model.librarysort.LikedBucket
++import com.maxrave.domain.data.model.librarysort.LikedSortRules
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.runBlocking
++import kotlinx.datetime.LocalDateTime
++import kotlin.test.AfterTest
++import kotlin.test.BeforeTest
++import kotlin.test.Test
++import kotlin.test.assertEquals
++import kotlin.test.assertNotNull
++import kotlin.test.assertNull
++import kotlin.test.assertTrue
++
++/**
++ * Sorter tests against the real Room DAO and the real [MusicDatabase] schema on an in-memory
++ * SQLite database (bundled driver, desktop JVM). Nothing is mocked; Android itself is not
++ * exercised. Mirrors [ImportLikedRegressionTest]'s setup, including the sync dependency the
++ * 2.6.0 [LocalDataSource] constructor takes.
++ */
++class LikedSongSorterTest {
++    private lateinit var db: MusicDatabase
++    private lateinit var dao: DatabaseDao
++    private lateinit var dataSource: LocalDataSource
++
++    @BeforeTest
++    fun setUp() {
++        db =
++            Room
++                .inMemoryDatabaseBuilder<MusicDatabase>()
++                .addTypeConverter(Converters())
++                .setDriver(BundledSQLiteDriver())
++                .setQueryCoroutineContext(Dispatchers.IO)
++                .build()
++        dao = db.getDatabaseDao()
++        dataSource =
++            LocalDataSource(
++                dao,
++                db,
++                com.maxrave.data.librarysync.SyncChangeRecorder(
++                    db.getSyncDao(),
++                    com.maxrave.data.librarysync.SyncPrefs(
++                        object : androidx.datastore.core.DataStore<androidx.datastore.preferences.core.Preferences> {
++                            private val state =
++                                kotlinx.coroutines.flow.MutableStateFlow(
++                                    androidx.datastore.preferences.core.emptyPreferences(),
++                                )
++                            override val data: kotlinx.coroutines.flow.Flow<androidx.datastore.preferences.core.Preferences> = state
++
++                            override suspend fun updateData(
++                                transform: suspend (androidx.datastore.preferences.core.Preferences) -> androidx.datastore.preferences.core.Preferences,
++                            ): androidx.datastore.preferences.core.Preferences {
++                                val updated = transform(state.value)
++                                state.value = updated
++                                return updated
++                            }
++                        },
++                    ),
++                ),
++            )
++    }
++
++    @AfterTest
++    fun tearDown() {
++        db.close()
++    }
++
++    private fun song(
++        id: String,
++        title: String,
++        artist: String,
++        liked: Boolean = true,
++    ) = SongEntity(
++        videoId = id,
++        duration = "3:00",
++        durationSeconds = 180,
++        isAvailable = true,
++        isExplicit = false,
++        likeStatus = "",
++        title = title,
++        videoType = "",
++        category = null,
++        resultType = null,
++        liked = liked,
++        totalPlayTime = 0,
++        favoriteAt = LocalDateTime(2026, 1, 1, 0, 0),
++        artistName = listOf(artist),
++    )
++
++    private fun sorter(
++        rules: LikedSortRules = LikedSortRules(),
++        removeOnUnlike: Boolean = false,
++    ) = LikedSongSorter(dataSource, removeOnUnlike = removeOnUnlike) { rules }
++
++    private fun tracksOf(title: String): List<String> =
++        runBlocking { dao.getLocalPlaylistByTitle(title)?.tracks.orEmpty() }
++
++    @Test
++    fun firstPassCreatesThreePlaylistsAndFilesEveryLikedSong() {
++        val rules = LikedSortRules(artistRules = mapOf("Akon" to "english"))
++        runBlocking {
++            dao.insertSong(song("p1", "MONTAGEM X", "DJ X"))
++            dao.insertSong(song("e1", "Lonely", "Akon"))
++            dao.insertSong(song("h1", "Aankhein Khuli", "Lata Mangeshkar"))
++            dao.insertSong(song("u1", "Not Liked", "Akon", liked = false))
++
++            val result = sorter(rules).sortAllLiked()
++
++            assertEquals(3, result.playlistsCreated)
++            assertEquals(3, result.songsAdded)
++            assertEquals(0, result.alreadyInPlaylist)
++            assertEquals(1, result.phonkAdded)
++            assertEquals(1, result.englishAdded)
++            assertEquals(1, result.hindiAdded)
++            assertEquals(listOf("p1"), tracksOf("Phonk"))
++            assertEquals(listOf("e1"), tracksOf("English"))
++            assertEquals(listOf("h1"), tracksOf("Hindi"))
++            // The unliked song is untouched, and the sort never flips liked flags.
++            assertTrue(dao.getSong("p1")!!.liked)
++            assertTrue(tracksOf("English").none { it == "u1" })
++        }
++    }
++
++    @Test
++    fun secondPassIsIdempotentNoDuplicatePairsOrTracks() {
++        runBlocking {
++            dao.insertSong(song("e1", "Lonely", "Akon"))
++            val s = sorter(LikedSortRules(artistRules = mapOf("Akon" to "english")))
++            s.sortAllLiked()
++
++            val second = s.sortAllLiked()
++
++            assertEquals(0, second.playlistsCreated)
++            assertEquals(0, second.songsAdded)
++            assertEquals(1, second.alreadyInPlaylist)
++            assertEquals(listOf("e1"), tracksOf("English"))
++            val playlistId = dao.getLocalPlaylistByTitle("English")!!.id
++            assertNotNull(dao.findPlaylistPairOfSongNullable("e1", playlistId))
++        }
++    }
++
++    @Test
++    fun onLikedFilesTheNewSongIntoItsBucket() {
++        runBlocking {
++            dao.insertSong(song("e1", "Lonely", "Akon"))
++            val s = sorter(LikedSortRules(artistRules = mapOf("Akon" to "english")))
++            s.sortAllLiked()
++            dao.insertSong(song("e2", "Smack That", "Akon"))
++
++            val bucket = s.onLiked("e2")
++
++            assertEquals(LikedBucket.ENGLISH, bucket)
++            assertEquals(listOf("e1", "e2"), tracksOf("English"))
++        }
++    }
++
++    @Test
++    fun onUnlikedRemovesOnlyWhenRemovalIsEnabled() {
++        runBlocking {
++            dao.insertSong(song("e1", "Lonely", "Akon"))
++            val rules = LikedSortRules(artistRules = mapOf("Akon" to "english"))
++            val keeping = sorter(rules, removeOnUnlike = false)
++            keeping.sortAllLiked()
++
++            keeping.onUnliked("e1")
++            assertEquals(listOf("e1"), tracksOf("English"))
++
++            val removing = sorter(rules, removeOnUnlike = true)
++            removing.onUnliked("e1")
++            assertEquals(emptyList(), tracksOf("English"))
++            val playlistId = dao.getLocalPlaylistByTitle("English")!!.id
++            assertNull(dao.findPlaylistPairOfSongNullable("e1", playlistId))
++        }
++    }
++}
+diff --git a/domain/src/commonMain/kotlin/com/maxrave/domain/data/model/importdata/ImportData.kt b/domain/src/commonMain/kotlin/com/maxrave/domain/data/model/importdata/ImportData.kt
+index f9e0fb0..4eb2f8f 100644
+--- a/domain/src/commonMain/kotlin/com/maxrave/domain/data/model/importdata/ImportData.kt
++++ b/domain/src/commonMain/kotlin/com/maxrave/domain/data/model/importdata/ImportData.kt
+@@ -15,6 +15,14 @@ import kotlinx.serialization.Serializable
+ data class ImportData(
+     val songs: List<ImportSong> = emptyList(),
+     val playlists: List<ImportPlaylist> = emptyList(),
++    /**
++     * Personal liked-songs sorting rules (never part of the public converter format): an exact
++     * artist name to a bucket ("phonk", "english" or "hindi"). Stored on the device at import
++     * time; a file without them leaves the stored rules untouched.
++     */
++    val artistRules: Map<String, String> = emptyMap(),
++    /** videoId to bucket; wins over every other sorting signal. */
++    val songOverrides: Map<String, String> = emptyMap(),
+ )
+ 
+ /**
+@@ -37,6 +45,10 @@ data class ImportSong(
+     val isExplicit: Boolean = false,
+     val thumbnails: String? = null,
+     val videoType: String = "",
++    /** When true the song is explicitly marked liked on import (never un-liked). */
++    val liked: Boolean = false,
++    /** 0 = most recently liked. Only orders the liked list; ignored unless [liked] is true. */
++    val likedRank: Int? = null,
+ )
+ 
+ /**
+diff --git a/domain/src/commonMain/kotlin/com/maxrave/domain/data/model/librarysort/LikedSort.kt b/domain/src/commonMain/kotlin/com/maxrave/domain/data/model/librarysort/LikedSort.kt
+new file mode 100644
+index 0000000..4da8f52
+--- /dev/null
++++ b/domain/src/commonMain/kotlin/com/maxrave/domain/data/model/librarysort/LikedSort.kt
+@@ -0,0 +1,70 @@
++package com.maxrave.domain.data.model.librarysort
++
++/**
++ * The three fixed personal playlists a liked song is filed into. The taxonomy is exact: phonk
++ * goes to Phonk, English goes to English, and every other language goes to Hindi - there is no
++ * fourth bucket.
++ */
++enum class LikedBucket(
++    val playlistTitle: String,
++    val ruleName: String,
++) {
++    PHONK("Phonk", "phonk"),
++    ENGLISH("English", "english"),
++    HINDI("Hindi", "hindi"),
++    ;
++
++    companion object {
++        fun fromRuleName(name: String?): LikedBucket? =
++            when (name?.trim()?.lowercase()) {
++                PHONK.ruleName -> PHONK
++                ENGLISH.ruleName -> ENGLISH
++                HINDI.ruleName -> HINDI
++                else -> null
++            }
++    }
++}
++
++/** What one one-time sort pass did, reported to the user when it finishes. */
++data class LikedSortResult(
++    val playlistsCreated: Int,
++    val songsAdded: Int,
++    val alreadyInPlaylist: Int,
++    val phonkAdded: Int,
++    val englishAdded: Int,
++    val hindiAdded: Int,
++)
++
++/** Private per-song and per-artist bucket rules, carried in from the import file. */
++data class LikedSortRules(
++    val artistRules: Map<String, String> = emptyMap(),
++    val songOverrides: Map<String, String> = emptyMap(),
++)
++
++/**
++ * Rule-based bucket assignment for one song.
++ *
++ * The app stores no genre or language metadata, so this is a heuristic, not the truth about a
++ * song. Per-song overrides win, then the artist table (the first credited artist with a rule
++ * decides), then self-labelling phonk tokens in the title/album, and everything else falls
++ * through to Hindi per the taxonomy. Word boundaries keep "Funkytown" out of Phonk.
++ */
++object LikedSongClassifier {
++    private val PHONK_TOKEN =
++        Regex("\\b(montagem|phonk|funk|batid[aã]o|automotivo)\\b", RegexOption.IGNORE_CASE)
++
++    fun bucketFor(
++        videoId: String,
++        title: String,
++        albumName: String?,
++        artistNames: List<String>,
++        rules: LikedSortRules,
++    ): LikedBucket {
++        LikedBucket.fromRuleName(rules.songOverrides[videoId])?.let { return it }
++        for (artist in artistNames) {
++            LikedBucket.fromRuleName(rules.artistRules[artist])?.let { return it }
++        }
++        if (PHONK_TOKEN.containsMatchIn(title) || PHONK_TOKEN.containsMatchIn(albumName.orEmpty())) return LikedBucket.PHONK
++        return LikedBucket.HINDI
++    }
++}
+diff --git a/domain/src/commonMain/kotlin/com/maxrave/domain/manager/DataStoreManager.kt b/domain/src/commonMain/kotlin/com/maxrave/domain/manager/DataStoreManager.kt
+index 216402e..ca6a419 100644
+--- a/domain/src/commonMain/kotlin/com/maxrave/domain/manager/DataStoreManager.kt
++++ b/domain/src/commonMain/kotlin/com/maxrave/domain/manager/DataStoreManager.kt
+@@ -480,6 +480,18 @@ interface DataStoreManager {
+ 
+     suspend fun setAutoDownloadLikedSongs(enabled: Boolean)
+ 
++    /**
++     * Personal liked-songs sorting rules as raw JSON objects (artist name or videoId to bucket),
++     * written by the import path and read by the liked-songs sorter. Null means no rules stored.
++     */
++    val likedSortArtistRules: Flow<String?>
++
++    suspend fun setLikedSortArtistRules(rulesJson: String?)
++
++    val likedSortSongOverrides: Flow<String?>
++
++    suspend fun setLikedSortSongOverrides(overridesJson: String?)
++
+     /**
+      * Smart downloads (Android only) keep the songs played most, scored from local tracking,
+      * downloaded, and refresh them at most once a day when the app opens on an unmetered network.
+diff --git a/domain/src/commonMain/kotlin/com/maxrave/domain/repository/SongRepository.kt b/domain/src/commonMain/kotlin/com/maxrave/domain/repository/SongRepository.kt
+index e1ad385..8f58ee5 100644
+--- a/domain/src/commonMain/kotlin/com/maxrave/domain/repository/SongRepository.kt
++++ b/domain/src/commonMain/kotlin/com/maxrave/domain/repository/SongRepository.kt
+@@ -1,5 +1,7 @@
+ package com.maxrave.domain.repository
+ 
++import com.maxrave.domain.data.model.librarysort.LikedSortResult
++
+ import com.maxrave.domain.data.entities.QueueEntity
+ import com.maxrave.domain.data.entities.SongEntity
+ import com.maxrave.domain.data.entities.SongInfoEntity
+@@ -102,6 +104,13 @@ interface SongRepository {
+         likeStatus: Int,
+     )
+ 
++    /**
++     * One-time pass filing every liked song into the three personal bucket playlists
++     * (Phonk / English / Hindi). Songs already sitting in any of them are left in place, so a
++     * re-run only picks up what is new. Liked flags are never touched.
++     */
++    suspend fun sortAllLikedSongsIntoBuckets(): LikedSortResult
++
+     fun updateSongInLibrary(
+         inLibrary: LocalDateTime,
+         videoId: String,
+diff --git a/media/media3/build.gradle.kts b/media/media3/build.gradle.kts
+index 129eaf2..f3a5489 100644
+--- a/media/media3/build.gradle.kts
++++ b/media/media3/build.gradle.kts
+@@ -76,6 +76,9 @@ dependencies {
+     implementation(libs.okhttp3.logging.interceptor)
+     implementation(libs.coroutines.guava)
+ 
++    // Offline wake-word/command recognizer (fork voice listener); Apache-2.0, no account/key
++    implementation("com.alphacephei:vosk-android:0.3.75")
++
+     // Android Auto (Car App Library media templates)
+     implementation(libs.car.app.core)
+     implementation(libs.car.app.projected)
+diff --git a/media/media3/consumer-rules.pro b/media/media3/consumer-rules.pro
+index e69de29..19bdf1b 100644
+--- a/media/media3/consumer-rules.pro
++++ b/media/media3/consumer-rules.pro
+@@ -0,0 +1,16 @@
++# JNA (net.java.dev.jna:jna, transitive of com.alphacephei:vosk-android) is reflection+JNI
++# driven and ships no keep rules of its own (verified in both AARs): jnidispatch looks up
++# com.sun.jna.Pointer.peer and JNA's direct-mapped native methods BY NAME at runtime.
++# R8 stripping/renaming them kills the first Model load with
++# UnsatisfiedLinkError "Can't obtain peer field ID for class com.sun.jna.Pointer".
++-keep class com.sun.jna.** { *; }
++# org.vosk.LibVosk's direct-mapped natives (vosk_model_new, vosk_recognizer_new, ...) and the
++# PointerType subclasses (Model, Recognizer, SpeakerModel) are bound/read through JNA.
++-keep class org.vosk.** { *; }
++# JNA's Native$AWT helper (kept by the rule above) references java.awt.*, which does not exist
++# on Android; R8 hard-errors on the missing types. Dead code on Android - Vosk never requests
++# AWT component IDs. Verified the only non-Android reference surface in all of JNA 5.18.1.
++-dontwarn java.awt.**
++# sherpa-onnx keyword spotter (Apache-2.0): its JNI layer binds the Kotlin classes, their native
++# methods and their data-class fields BY NAME (GetFieldID/GetMethodID), so R8 must not touch them.
++-keep class com.k2fsa.sherpa.onnx.** { *; }
+diff --git a/media/media3/src/main/assets/kws/keywords.txt b/media/media3/src/main/assets/kws/keywords.txt
+new file mode 100644
+index 0000000..5a7e4e8
+--- /dev/null
++++ b/media/media3/src/main/assets/kws/keywords.txt
+@@ -0,0 +1 @@
++▁HE Y ▁ Z OR A :1.5 #0.30
+diff --git a/media/media3/src/main/assets/voice-oss-notices.txt b/media/media3/src/main/assets/voice-oss-notices.txt
+new file mode 100644
+index 0000000..cfb40d9
+--- /dev/null
++++ b/media/media3/src/main/assets/voice-oss-notices.txt
+@@ -0,0 +1,238 @@
++OPEN-SOURCE NOTICES - "Hey Zora" offline voice listener (SimpMusic fork addition)
++
++Voice-control modifications by Arhaan Ansari.
++
++This application includes the following third-party components for the offline
++voice listener feature. Items 1-4 are licensed under the Apache License, Version 2.0
++(see the note on item 4); item 5 is MIT. The Apache text follows at the end of this file.
++
++1) Vosk speech recognition library (com.alphacephei:vosk-android)
++   Copyright Alpha Cephei Inc. and contributors
++   https://github.com/alphacep/vosk-api
++
++2) Speech model vosk-model-small-en-us-0.15
++   Copyright 2020 Alpha Cephei Inc
++   https://alphacephei.com/vosk/models
++
++3) sherpa-onnx (keyword spotting engine and Kotlin/JNI API, release v2.0.1)
++   Copyright (c) Xiaomi Corporation and k2-fsa contributors. Apache License, Version 2.0.
++   https://github.com/k2-fsa/sherpa-onnx
++
++4) Keyword spotting model sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01
++   The model publisher's README (shipped inside the official release archive) states
++   "license: Apache License 2.0". The archive carries no separate LICENSE file. The model was
++   trained on GigaSpeech XL; GigaSpeech's dataset terms limit dataset access to non-commercial
++   research and say the user of a model trained on it must verify fair-use terms for their use.
++   That question has not been answered upstream. Treat this model as for private use only.
++   https://github.com/k2-fsa/sherpa-onnx/releases/tag/kws-models
++
++5) ONNX Runtime (libonnxruntime.so shipped in the sherpa-onnx Android release)
++   Copyright (c) Microsoft Corporation. MIT License.
++   https://github.com/microsoft/onnxruntime
++
++========================================================================
++Apache License, Version 2.0 (full text)
++========================================================================
++
++
++                                 Apache License
++                           Version 2.0, January 2004
++                        http://www.apache.org/licenses/
++
++   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
++
++   1. Definitions.
++
++      "License" shall mean the terms and conditions for use, reproduction,
++      and distribution as defined by Sections 1 through 9 of this document.
++
++      "Licensor" shall mean the copyright owner or entity authorized by
++      the copyright owner that is granting the License.
++
++      "Legal Entity" shall mean the union of the acting entity and all
++      other entities that control, are controlled by, or are under common
++      control with that entity. For the purposes of this definition,
++      "control" means (i) the power, direct or indirect, to cause the
++      direction or management of such entity, whether by contract or
++      otherwise, or (ii) ownership of fifty percent (50%) or more of the
++      outstanding shares, or (iii) beneficial ownership of such entity.
++
++      "You" (or "Your") shall mean an individual or Legal Entity
++      exercising permissions granted by this License.
++
++      "Source" form shall mean the preferred form for making modifications,
++      including but not limited to software source code, documentation
++      source, and configuration files.
++
++      "Object" form shall mean any form resulting from mechanical
++      transformation or translation of a Source form, including but
++      not limited to compiled object code, generated documentation,
++      and conversions to other media types.
++
++      "Work" shall mean the work of authorship, whether in Source or
++      Object form, made available under the License, as indicated by a
++      copyright notice that is included in or attached to the work
++      (an example is provided in the Appendix below).
++
++      "Derivative Works" shall mean any work, whether in Source or Object
++      form, that is based on (or derived from) the Work and for which the
++      editorial revisions, annotations, elaborations, or other modifications
++      represent, as a whole, an original work of authorship. For the purposes
++      of this License, Derivative Works shall not include works that remain
++      separable from, or merely link (or bind by name) to the interfaces of,
++      the Work and Derivative Works thereof.
++
++      "Contribution" shall mean any work of authorship, including
++      the original version of the Work and any modifications or additions
++      to that Work or Derivative Works thereof, that is intentionally
++      submitted to Licensor for inclusion in the Work by the copyright owner
++      or by an individual or Legal Entity authorized to submit on behalf of
++      the copyright owner. For the purposes of this definition, "submitted"
++      means any form of electronic, verbal, or written communication sent
++      to the Licensor or its representatives, including but not limited to
++      communication on electronic mailing lists, source code control systems,
++      and issue tracking systems that are managed by, or on behalf of, the
++      Licensor for the purpose of discussing and improving the Work, but
++      excluding communication that is conspicuously marked or otherwise
++      designated in writing by the copyright owner as "Not a Contribution."
++
++      "Contributor" shall mean Licensor and any individual or Legal Entity
++      on behalf of whom a Contribution has been received by Licensor and
++      subsequently incorporated within the Work.
++
++   2. Grant of Copyright License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      copyright license to reproduce, prepare Derivative Works of,
++      publicly display, publicly perform, sublicense, and distribute the
++      Work and such Derivative Works in Source or Object form.
++
++   3. Grant of Patent License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      (except as stated in this section) patent license to make, have made,
++      use, offer to sell, sell, import, and otherwise transfer the Work,
++      where such license applies only to those patent claims licensable
++      by such Contributor that are necessarily infringed by their
++      Contribution(s) alone or by combination of their Contribution(s)
++      with the Work to which such Contribution(s) was submitted. If You
++      institute patent litigation against any entity (including a
++      cross-claim or counterclaim in a lawsuit) alleging that the Work
++      or a Contribution incorporated within the Work constitutes direct
++      or contributory patent infringement, then any patent licenses
++      granted to You under this License for that Work shall terminate
++      as of the date such litigation is filed.
++
++   4. Redistribution. You may reproduce and distribute copies of the
++      Work or Derivative Works thereof in any medium, with or without
++      modifications, and in Source or Object form, provided that You
++      meet the following conditions:
++
++      (a) You must give any other recipients of the Work or
++          Derivative Works a copy of this License; and
++
++      (b) You must cause any modified files to carry prominent notices
++          stating that You changed the files; and
++
++      (c) You must retain, in the Source form of any Derivative Works
++          that You distribute, all copyright, patent, trademark, and
++          attribution notices from the Source form of the Work,
++          excluding those notices that do not pertain to any part of
++          the Derivative Works; and
++
++      (d) If the Work includes a "NOTICE" text file as part of its
++          distribution, then any Derivative Works that You distribute must
++          include a readable copy of the attribution notices contained
++          within such NOTICE file, excluding those notices that do not
++          pertain to any part of the Derivative Works, in at least one
++          of the following places: within a NOTICE text file distributed
++          as part of the Derivative Works; within the Source form or
++          documentation, if provided along with the Derivative Works; or,
++          within a display generated by the Derivative Works, if and
++          wherever such third-party notices normally appear. The contents
++          of the NOTICE file are for informational purposes only and
++          do not modify the License. You may add Your own attribution
++          notices within Derivative Works that You distribute, alongside
++          or as an addendum to the NOTICE text from the Work, provided
++          that such additional attribution notices cannot be construed
++          as modifying the License.
++
++      You may add Your own copyright statement to Your modifications and
++      may provide additional or different license terms and conditions
++      for use, reproduction, or distribution of Your modifications, or
++      for any such Derivative Works as a whole, provided Your use,
++      reproduction, and distribution of the Work otherwise complies with
++      the conditions stated in this License.
++
++   5. Submission of Contributions. Unless You explicitly state otherwise,
++      any Contribution intentionally submitted for inclusion in the Work
++      by You to the Licensor shall be under the terms and conditions of
++      this License, without any additional terms or conditions.
++      Notwithstanding the above, nothing herein shall supersede or modify
++      the terms of any separate license agreement you may have executed
++      with Licensor regarding such Contributions.
++
++   6. Trademarks. This License does not grant permission to use the trade
++      names, trademarks, service marks, or product names of the Licensor,
++      except as required for reasonable and customary use in describing the
++      origin of the Work and reproducing the content of the NOTICE file.
++
++   7. Disclaimer of Warranty. Unless required by applicable law or
++      agreed to in writing, Licensor provides the Work (and each
++      Contributor provides its Contributions) on an "AS IS" BASIS,
++      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
++      implied, including, without limitation, any warranties or conditions
++      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
++      PARTICULAR PURPOSE. You are solely responsible for determining the
++      appropriateness of using or redistributing the Work and assume any
++      risks associated with Your exercise of permissions under this License.
++
++   8. Limitation of Liability. In no event and under no legal theory,
++      whether in tort (including negligence), contract, or otherwise,
++      unless required by applicable law (such as deliberate and grossly
++      negligent acts) or agreed to in writing, shall any Contributor be
++      liable to You for damages, including any direct, indirect, special,
++      incidental, or consequential damages of any character arising as a
++      result of this License or out of the use or inability to use the
++      Work (including but not limited to damages for loss of goodwill,
++      work stoppage, computer failure or malfunction, or any and all
++      other commercial damages or losses), even if such Contributor
++      has been advised of the possibility of such damages.
++
++   9. Accepting Warranty or Additional Liability. While redistributing
++      the Work or Derivative Works thereof, You may choose to offer,
++      and charge a fee for, acceptance of support, warranty, indemnity,
++      or other liability obligations and/or rights consistent with this
++      License. However, in accepting such obligations, You may act only
++      on Your own behalf and on Your sole responsibility, not on behalf
++      of any other Contributor, and only if You agree to indemnify,
++      defend, and hold each Contributor harmless for any liability
++      incurred by, or claims asserted against, such Contributor by reason
++      of your accepting any such warranty or additional liability.
++
++   END OF TERMS AND CONDITIONS
++
++   APPENDIX: How to apply the Apache License to your work.
++
++      To apply the Apache License to your work, attach the following
++      boilerplate notice, with the fields enclosed by brackets "[]"
++      replaced with your own identifying information. (Don't include
++      the brackets!)  The text should be enclosed in the appropriate
++      comment syntax for the file format. We also recommend that a
++      file or class name and description of purpose be included on the
++      same "printed page" as the copyright notice for easier
++      identification within third-party archives.
++
++   Copyright [yyyy] [name of copyright owner]
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
+diff --git a/media/media3/src/main/java/com/maxrave/media3/service/callback/SimpleMediaSessionCallback.kt b/media/media3/src/main/java/com/maxrave/media3/service/callback/SimpleMediaSessionCallback.kt
+index 6e125c4..226d3d2 100644
+--- a/media/media3/src/main/java/com/maxrave/media3/service/callback/SimpleMediaSessionCallback.kt
++++ b/media/media3/src/main/java/com/maxrave/media3/service/callback/SimpleMediaSessionCallback.kt
+@@ -51,6 +51,8 @@ import com.maxrave.domain.utils.connectArtists
+ import com.maxrave.domain.utils.toArrayListTrack
+ import com.maxrave.domain.utils.toListName
+ import com.maxrave.domain.utils.toListTrack
++import com.maxrave.media3.voice.VoiceDiagnostics
++import com.maxrave.media3.voice.VoiceOutcome
+ import com.maxrave.domain.utils.toPlaylistEntity
+ import com.maxrave.domain.utils.toSongEntity
+ import com.maxrave.domain.utils.toTrack
+@@ -597,6 +599,180 @@ internal class SimpleMediaSessionCallback(
+             } ?: LibraryResult.ofError(SessionError.ERROR_UNKNOWN)
+         }
+ 
++    /**
++     * Voice request: liked songs first (strict title match), else the app's online song search with a
++     * confidence check. Anything unclear is reported and NOT played; it never falls back to the old queue.
++     */
++    private suspend fun handleVoiceQuery(voiceQuery: String) {
++        try {
++            val spoken = VoiceTitleMatcher.parse(voiceQuery)
++            val wanted = spoken.full
++            val likedSongs = songRepository.getLikedSongs().first()
++            val titles = likedSongs.map { it.title }
++            val likedCands =
++                likedSongs.map {
++                    VoiceTitleMatcher.Cand(
++                        title = it.title,
++                        artists = it.artistName ?: emptyList(),
++                        album = it.albumName,
++                        videoId = it.videoId,
++                    )
++                }
++            when (val liked = VoiceTitleMatcher.matchLikedQualified(spoken, likedCands)) {
++                is VoiceTitleMatcher.Liked.Play -> {
++                    val matched = likedSongs[liked.index].toTrack()
++                    mediaPlayerHandler.setQueueData(
++                        QueueData.Data(
++                            listTracks = likedSongs.toArrayListTrack(),
++                            firstPlayedTrack = matched,
++                            playlistId = null,
++                            playlistName = context.getString(R.string.favorites),
++                            playlistType = PlaylistType.LOCAL_PLAYLIST,
++                            continuation = null,
++                        ),
++                    )
++                    mediaPlayerHandler.loadMediaItem(matched, Config.PLAYLIST_CLICK, liked.index)
++                    VoiceDiagnostics.report("Handed \"${titles[liked.index]}\" (liked songs) to the player.", VoiceOutcome.PLAYED)
++                    return
++                }
++
++                is VoiceTitleMatcher.Liked.Ambiguous -> {
++                    val names = liked.indexes.take(3).joinToString(", ") { "\"${titles[it]}\"" }
++                    VoiceDiagnostics.report(
++                        "Not played: ${liked.indexes.size} liked songs match \"$wanted\": $names. Say more of the title.",
++                        VoiceOutcome.NOT_PLAYED,
++                    )
++                    return
++                }
++
++                VoiceTitleMatcher.Liked.None -> {
++                    // voice18: the exact generic request "play a song" plays a random Liked song.
++                    // Runs only after the named-title match above missed, so named play is
++                    // unchanged; anything else falls through to the online search as before.
++                    if (VoiceTitleMatcher.isRandomLikedRequest(spoken.full)) {
++                        if (likedSongs.isEmpty()) {
++                            VoiceDiagnostics.report("Not played: no liked songs yet.", VoiceOutcome.NOT_PLAYED)
++                            return
++                        }
++                        val randomIndex = kotlin.random.Random.nextInt(likedSongs.size)
++                        val picked = likedSongs[randomIndex].toTrack()
++                        mediaPlayerHandler.setQueueData(
++                            QueueData.Data(
++                                listTracks = likedSongs.toArrayListTrack(),
++                                firstPlayedTrack = picked,
++                                playlistId = null,
++                                playlistName = context.getString(R.string.favorites),
++                                playlistType = PlaylistType.LOCAL_PLAYLIST,
++                                continuation = null,
++                            ),
++                        )
++                        mediaPlayerHandler.loadMediaItem(picked, Config.PLAYLIST_CLICK, randomIndex)
++                        VoiceDiagnostics.report("Handed \"${titles[randomIndex]}\" (random liked song) to the player.", VoiceOutcome.PLAYED)
++                        return
++                    }
++                }
++            }
++            if (wanted.length < 4) {
++                VoiceDiagnostics.report("Not played: \"$wanted\" is too short to search safely.", VoiceOutcome.NOT_PLAYED)
++                return
++            }
++            VoiceDiagnostics.report("Not in liked songs. Searching online for \"$wanted\"...", VoiceOutcome.PROGRESS)
++            val results: List<Track> =
++                searchRepository.getSearchDataSong(wanted).lastOrNull()?.let { resource ->
++                    when (resource) {
++                        is Resource.Success -> resource.data?.toListTrack() ?: emptyList()
++                        else -> null
++                    }
++                } ?: run {
++                    VoiceDiagnostics.report("Not played: online search failed (no network?).", VoiceOutcome.NOT_PLAYED)
++                    return
++                }
++            val top = results.filter { it.isAvailable }.take(10)
++            fun artistsOf(t: Track): List<String> = t.artists?.mapNotNull { a -> a.name } ?: emptyList()
++            val onlineCands =
++                top.map {
++                    VoiceTitleMatcher.Cand(title = it.title, artists = artistsOf(it), album = it.album?.name, videoId = it.videoId)
++                }
++            // Popularity signals for the tie-break: the user's own local history first. Public
++            // views are fetched lazily, only if the personal signals cannot resolve the pick
++            // (view counts never make a non-matching song playable). A failed videos search or
++            // missing counts degrade to the personal signal, then to refusal.
++            val candIds = onlineCands.map { it.videoId }
++            val localStats =
++                runCatching { songRepository.getSongsByListVideoId(candIds).first() }
++                    .getOrDefault(emptyList())
++                    .associateBy { it.videoId }
++            val playlistIds =
++                runCatching {
++                    localPlaylistRepository
++                        .getAllLocalPlaylists()
++                        .first()
++                        .flatMap { p -> runCatching { localPlaylistRepository.getListTrackVideoId(p.id) }.getOrDefault(emptyList()) }
++                        .toSet()
++                }.getOrDefault(emptySet())
++            fun popWith(viewsOf: (VoiceTitleMatcher.Cand) -> Long?) =
++                onlineCands.associate { cand ->
++                    val e = localStats[cand.videoId]
++                    cand.videoId to
++                        VoiceTitleMatcher.Pop(
++                            views = viewsOf(cand),
++                            saved = e?.liked == true || playlistIds.contains(cand.videoId),
++                            plays = e?.totalPlayTime ?: 0,
++                        )
++                }
++            // Pass 1: personal signals only (views unknown). Saved, then play count, decide first.
++            var decision = VoiceTitleMatcher.decideOnline(spoken, onlineCands, popWith { null })
++            if (decision is VoiceTitleMatcher.Online.Refuse && onlineCands.size > 1) {
++                // Personal signals could not resolve it: fetch public view counts and retry once.
++                // Identical outcome to an eager search, because views rank after saved and plays.
++                val viewRows: List<VoiceTitleMatcher.ViewRow> =
++                    searchRepository.getSearchDataVideo(wanted).lastOrNull()?.let { resource ->
++                        when (resource) {
++                            is Resource.Success ->
++                                resource.data?.map {
++                                    VoiceTitleMatcher.ViewRow(
++                                        title = it.title,
++                                        artists = it.artists?.mapNotNull { a -> a.name } ?: emptyList(),
++                                        views = VoiceTitleMatcher.parseViews(it.views),
++                                        videoId = it.videoId,
++                                    )
++                                } ?: emptyList()
++                            else -> emptyList()
++                        }
++                    } ?: emptyList()
++                decision = VoiceTitleMatcher.decideOnline(spoken, onlineCands, popWith { cand -> VoiceTitleMatcher.viewsFor(wanted, cand, viewRows) })
++            }
++            val pick =
++                when (val d = decision) {
++                    is VoiceTitleMatcher.Online.Play -> top.first { it.videoId == d.videoId }
++                    is VoiceTitleMatcher.Online.Refuse -> {
++                        val shown =
++                            top.take(3).joinToString(", ") { "\"${it.title}\" - ${artistsOf(it).firstOrNull() ?: "?"}" }
++                        VoiceDiagnostics.report(
++                            "Not played: ${d.reason}." + if (shown.isNotEmpty()) " Top results: $shown." else "",
++                            VoiceOutcome.NOT_PLAYED,
++                        )
++                        return
++                    }
++                }
++            mediaPlayerHandler.setQueueData(
++                QueueData.Data(
++                    listTracks = arrayListOf(pick),
++                    firstPlayedTrack = pick,
++                    playlistId = "RDAMVM${pick.videoId}",
++                    playlistName = "\"${pick.title}\" Radio",
++                    playlistType = PlaylistType.RADIO,
++                    continuation = null,
++                ),
++            )
++            mediaPlayerHandler.loadMediaItem(pick, Config.SONG_CLICK, 0)
++            VoiceDiagnostics.report("Handed \"${pick.title}\" (online search) to the player.", VoiceOutcome.PLAYED)
++        } catch (e: Exception) {
++            if (e is kotlinx.coroutines.CancellationException) throw e
++            VoiceDiagnostics.report("Not played: voice request failed (${e.message}).", VoiceOutcome.NOT_PLAYED)
++        }
++    }
++
+     /**
+      * Something tapped in the car. The queue is loaded through [MediaPlayerHandler], and the session
+      * gets an empty item list back, as it always has. When nothing could be found to play, the
+@@ -614,6 +790,21 @@ internal class SimpleMediaSessionCallback(
+         startIndex: Int,
+         startPositionMs: Long,
+     ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
++        val voiceQuery =
++            mediaItems
++                .firstOrNull()
++                ?.takeIf { it.mediaId.isBlank() || it.mediaId == MediaItem.DEFAULT_MEDIA_ID }
++                ?.requestMetadata
++                ?.searchQuery
++                ?.trim()
++                ?.takeIf { it.isNotEmpty() }
++        // Voice request (e.g. Google Assistant): liked songs first, else confident online match; unclear -> nothing plays.
++        if (voiceQuery != null) {
++            return scope.future {
++                handleVoiceQuery(voiceQuery)
++                MediaSession.MediaItemsWithStartPosition(emptyList(), startIndex, startPositionMs)
++            }
++        }
+         val mediaId = mediaItems.firstOrNull()?.mediaId
+         return Futures.transformAsync(
+             scope.future { if (playFromCar(mediaId)) MediaSession.MediaItemsWithStartPosition(emptyList(), startIndex, startPositionMs) else null },
+diff --git a/media/media3/src/main/java/com/maxrave/media3/service/callback/VoiceLikedSongMatcher.kt b/media/media3/src/main/java/com/maxrave/media3/service/callback/VoiceLikedSongMatcher.kt
+new file mode 100644
+index 0000000..c14c449
+--- /dev/null
++++ b/media/media3/src/main/java/com/maxrave/media3/service/callback/VoiceLikedSongMatcher.kt
+@@ -0,0 +1,40 @@
++package com.maxrave.media3.service.callback
++
++/**
++ * Resolves a spoken search query (for example from Google Assistant / Gemini) to a liked-song
++ * index. Pure Kotlin so it is unit-testable on the JVM.
++ *
++ * Rules: strip a trailing "from/in/on (my) liked/favourite(s) (songs)" qualifier; an empty
++ * remainder never plays; an exact title match (case-insensitive) wins; otherwise a single
++ * "contains" match plays; several possible matches are ambiguous and return null so nothing
++ * unexpected starts playing.
++ */
++internal object VoiceLikedSongMatcher {
++    private val qualifier =
++        Regex("(?i)\\s+(from|in|on)\\s+(my\\s+)?(liked|favou?rite)s?( songs)?\\s*$")
++
++    /** The cleaned query [resolve] actually searches for (diagnostic display only). */
++    fun cleaned(query: String): String = query.trim().replace(qualifier, "").trim().lowercase()
++
++    /** Titles that contain the cleaned query (diagnostic display only; does not change [resolve]). */
++    fun candidates(
++        query: String,
++        titles: List<String>,
++    ): List<String> {
++        val wanted = cleaned(query)
++        if (wanted.isEmpty()) return emptyList()
++        return titles.filter { it.lowercase().contains(wanted) }
++    }
++
++    fun resolve(
++        query: String,
++        titles: List<String>,
++    ): Int? {
++        val wanted = query.trim().replace(qualifier, "").trim().lowercase()
++        if (wanted.isEmpty()) return null
++        val exact = titles.indexOfFirst { it.lowercase() == wanted }
++        if (exact >= 0) return exact
++        val contains = titles.withIndex().filter { it.value.lowercase().contains(wanted) }
++        return if (contains.size == 1) contains.first().index else null
++    }
++}
+diff --git a/media/media3/src/main/java/com/maxrave/media3/service/callback/VoiceTitleMatcher.kt b/media/media3/src/main/java/com/maxrave/media3/service/callback/VoiceTitleMatcher.kt
+new file mode 100644
+index 0000000..0bd00ee
+--- /dev/null
++++ b/media/media3/src/main/java/com/maxrave/media3/service/callback/VoiceTitleMatcher.kt
+@@ -0,0 +1,406 @@
++package com.maxrave.media3.service.callback
++
++/**
++ * Title matching for spoken song requests. Pure Kotlin so it is unit-testable on the JVM.
++ * Fail closed: ambiguous or weak matches never play; they are reported instead.
++ */
++internal object VoiceTitleMatcher {
++    sealed interface Liked {
++        data class Play(
++            val index: Int,
++        ) : Liked
++
++        data class Ambiguous(
++            val indexes: List<Int>,
++        ) : Liked
++
++        object None : Liked
++    }
++
++    private val qualifier = Regex("(?i)\\s+(from|in|on)\\s+(my\\s+)?(liked|favou?rite)s?( songs)?\\s*$")
++    private val bracketed = Regex("[(\\[][^)\\]]*[)\\]]")
++    private val nonWord = Regex("[^\\p{L}\\p{N}]+")
++    private val allowedExtra = setOf("by", "from", "song", "the", "a")
++
++    /** Lower-case words only: brackets (feat., remix tags) and punctuation removed. */
++    fun normalize(text: String): String =
++        text
++            .replace(bracketed, " ")
++            .lowercase()
++            .replace(nonWord, " ")
++            .trim()
++
++    /** The words to search for, without a trailing "from liked songs" qualifier. */
++    fun wantedFrom(query: String): String = normalize(query.trim().replace(qualifier, ""))
++
++    private fun fullNormalize(text: String): String = text.lowercase().replace(nonWord, " ").trim()
++
++    fun matchLiked(
++        wanted: String,
++        titles: List<String>,
++    ): Liked {
++        if (wanted.isEmpty()) return Liked.None
++        // Titles with a variant tag (remix, cover, live...) the user did not ask for are never candidates,
++        // so "royalty" cannot start a remix, and "royalty remix" cannot fall back to the original.
++        val pool = titles.indices.filter { !isUnaskedVariant(wanted, titles[it]) }
++        fun verdict(hits: List<Int>): Liked? =
++            when (hits.size) {
++                0 -> null
++                1 -> Liked.Play(hits[0])
++                else -> Liked.Ambiguous(hits.take(5))
++            }
++        verdict(pool.filter { fullNormalize(titles[it]) == wanted })?.let { return it }
++        verdict(pool.filter { normalize(titles[it]) == wanted })?.let { return it }
++        verdict(pool.filter { titleEquiv(normalize(titles[it]), wanted) })?.let { return it }
++        // Very short text is too easy to produce from noise: only a whole-title match may play.
++        if (wanted.length < 4) return Liked.None
++        val padded = " $wanted "
++        return verdict(pool.filter { " ${normalize(titles[it])} ".contains(padded) }) ?: Liked.None
++    }
++
++    private val variantWords =
++        setOf(
++            "cover", "remix", "live", "karaoke", "instrumental", "slowed", "reverb", "sped", "speed", "nightcore",
++            "lofi", "mashup", "acoustic", "remastered", "version", "edit", "tribute", "8d", "bass", "boosted", "reprise",
++        )
++
++    /** True when the raw title (brackets included) carries a variant tag the user did not ask for. */
++    fun isUnaskedVariant(
++        wanted: String,
++        title: String,
++    ): Boolean {
++        val asked = wanted.split(' ').toSet()
++        val tokens = title.lowercase().split(nonWord).filter { it.isNotEmpty() }
++        return tokens.any { it in variantWords && it !in asked }
++    }
++
++    /** True when the title equals the heard words exactly (after normalising) and is not an unasked variant. */
++    fun isExact(
++        wanted: String,
++        title: String,
++    ): Boolean = wanted.isNotEmpty() && normalize(title) == wanted && !isUnaskedVariant(wanted, title)
++
++    /**
++     * Whether an online search result is a confident match for what was heard: every heard word is
++     * explained by the title, the artist names or a small set of connecting words, at least one is in
++     * the title, and the title is not much longer than the heard words (so a long remix or medley
++     * title does not pass on one shared word).
++     */
++    fun acceptOnline(
++        wanted: String,
++        title: String,
++        artists: List<String>,
++    ): Boolean {
++        if (wanted.length < 4) return false
++        if (isUnaskedVariant(wanted, title)) return false
++        val heard = wanted.split(' ').filter { it.isNotEmpty() }
++        val titleWords = normalize(title).split(' ').filter { it.isNotEmpty() }
++        if (heard.isEmpty() || titleWords.isEmpty()) return false
++        val titleSet = titleWords.toSet()
++        val artistWords = artists.flatMap { normalize(it).split(' ') }.filter { it.isNotEmpty() }.toSet()
++        val explained = titleSet + artistWords + allowedExtra
++        if (!heard.all { wordIn(it, explained) }) return false
++        val inTitle = heard.count { wordIn(it, titleSet) }
++        if (inTitle == 0) return false
++        return inTitle.toDouble() / titleWords.size >= 0.5
++    }
++
++    /** True when at least one heard word is not part of the title, i.e. the user also said an artist. */
++    fun heardArtist(
++        wanted: String,
++        title: String,
++    ): Boolean {
++        val titleSet = normalize(title).split(' ').toSet()
++        return wanted.split(' ').filter { it.isNotEmpty() && it !in allowedExtra }.any { it !in titleSet }
++    }
++
++    // ---- Movie / album / artist qualifier and same-title ambiguity (online + liked) ----
++
++    /** What was said, split into the title words and an optional "from <movie/album>" part. */
++    data class Spoken(
++        val full: String,
++        val title: String,
++        val qualifier: List<String>,
++    )
++
++    private val fromSplit = Regex("\\s+(?:from|of|by|movie|film|album)\\s+")
++    private val numberWords = mapOf("one" to "1", "two" to "2", "three" to "3", "four" to "4", "five" to "5", "zero" to "0")
++
++    private val qualifierFiller = setOf("the", "a", "an", "movie", "film", "album", "song", "ost", "by", "from")
++
++    private fun canon(word: String): String = numberWords[word] ?: word
++
++    fun words(text: String): List<String> =
++        normalize(text).split(' ').filter { it.isNotEmpty() }.map { canon(it) }
++
++    /** Words in brackets, e.g. the movie in `Chammak Challo (From "Ra.One")`. */
++    private fun bracketWords(title: String): List<String> =
++        bracketed.findAll(title).flatMap { words(it.value.trim('(', ')', '[', ']')).asSequence() }.toList()
++
++    fun parse(query: String): Spoken {
++        val full = wantedFrom(query)
++        val parts = fromSplit.split(" $full ".trim(), limit = 2)
++        val title = parts[0].trim()
++        val qual = if (parts.size == 2) words(parts[1]).filter { it !in qualifierFiller } else emptyList()
++        return Spoken(full = full, title = title, qualifier = qual)
++    }
++
++    data class Cand(
++        val title: String,
++        val artists: List<String>,
++        val album: String?,
++        val videoId: String,
++    )
++
++    /** Every qualifier word appears in the album, a bracket of the title, or an artist name. */
++    fun qualifierSatisfied(
++        qualifier: List<String>,
++        c: Cand,
++    ): Boolean {
++        if (qualifier.isEmpty()) return true
++        val pool = (words(c.album ?: "") + bracketWords(c.title) + c.artists.flatMap { words(it) }).toSet()
++        return qualifier.all { it in pool }
++    }
++
++    private fun titleHit(
++        spoken: Spoken,
++        c: Cand,
++    ): Boolean =
++        normalize(c.title).let { n -> titleEquiv(n, spoken.full) || (spoken.qualifier.isNotEmpty() && titleEquiv(n, spoken.title)) } &&
++            !isUnaskedVariant(spoken.full, c.title)
++
++    sealed interface Online {
++        data class Play(
++            val videoId: String,
++        ) : Online
++
++        data class Refuse(
++            val reason: String,
++        ) : Online
++    }
++
++    /**
++     * Decision for an online search result list. Fail closed:
++     *  - a spoken movie/album must be found in the track's album, title brackets or artists;
++     *  - with only a title spoken, it plays only when exactly one same-title track exists in the
++     *    results (several versions of one title are never guessed between);
++     *  - an artist spoken (words beyond the title) falls back to [acceptOnline].
++     */
++    fun decideOnline(
++        spoken: Spoken,
++        results: List<Cand>,
++        pop: Map<String, Pop> = emptyMap(),
++    ): Online {
++        if (spoken.title.length < 4) return Online.Refuse("too short")
++        val hits = results.filter { titleHit(spoken, it) }.distinctBy { it.videoId }
++        if (spoken.qualifier.isNotEmpty()) {
++            val ok = hits.filter { qualifierSatisfied(spoken.qualifier, it) }
++            if (ok.isEmpty()) {
++                val seen = hits.take(3).joinToString(", ") { "\"${it.title}\" (${it.album ?: it.artists.firstOrNull() ?: "?"})" }
++                return Online.Refuse("no \"${spoken.title}\" matched \"${spoken.qualifier.joinToString(" ")}\"" + if (seen.isNotEmpty()) ". Found: $seen" else "")
++            }
++            val artistSets = ok.map { it.artists.firstOrNull()?.let { a -> normalize(a) } ?: "" }.distinct()
++            if (artistSets.size > 1) return Online.Refuse("several \"${spoken.title}\" match that movie/album; say the artist too")
++            return Online.Play(ok.first().videoId)
++        }
++        if (hits.size == 1 && results.firstOrNull()?.videoId == hits.first().videoId) return Online.Play(hits.first().videoId)
++        if (hits.size > 1) {
++            popularityPick(hits, pop)?.let { return Online.Play(it.videoId) }
++            val seen = hits.take(3).joinToString(", ") { "${it.artists.firstOrNull() ?: "?"}${it.album?.let { a -> " ($a)" } ?: ""}" }
++            return Online.Refuse("several versions of \"${spoken.title}\": $seen. Say the movie or artist too")
++        }
++        // No same-title hit: only an artist-qualified request ("title by artist") may still match.
++        val byArtist = results.filter { acceptOnline(spoken.full, it.title, it.artists) && heardArtist(spoken.full, it.title) }
++        val primary = byArtist.map { it.artists.firstOrNull()?.let { a -> normalize(a) } ?: "" }.distinct()
++        if (byArtist.isNotEmpty() && primary.size == 1) return Online.Play(byArtist.first().videoId)
++        return Online.Refuse("no confident match for \"${spoken.full}\"")
++    }
++
++    // ---- Romanised spelling tolerance and popularity tie-break (approved voice15 scope) ----
++
++    private const val FUZZY_MIN_LEN = 8
++    private const val FUZZY_MAX_DIST = 2
++    private const val WORD_FUZZY_MIN_LEN = 5
++
++    /** Banded Levenshtein: true only when the edit distance is at most [max]. */
++    internal fun levenshteinLeq(
++        a: String,
++        b: String,
++        max: Int,
++    ): Boolean {
++        if (kotlin.math.abs(a.length - b.length) > max) return false
++        var prev = IntArray(b.length + 1) { it }
++        for (i in 1..a.length) {
++            val cur = IntArray(b.length + 1)
++            cur[0] = i
++            var rowMin = Int.MAX_VALUE
++            for (j in 1..b.length) {
++                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
++                cur[j] = minOf(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
++                if (cur[j] < rowMin) rowMin = cur[j]
++            }
++            if (rowMin > max) return false
++            prev = cur
++        }
++        return prev[b.length] <= max
++    }
++
++    /**
++     * Romanised spelling tolerance for titles ("chhammak chhallo" = "chammak challo"): at most two
++     * edits, same first letter, and only when both sides have 8+ normalised characters. Shorter
++     * titles stay exact so unrelated short titles can never fuzzy-match.
++     */
++    fun titleEquiv(
++        a: String,
++        b: String,
++    ): Boolean {
++        if (a == b) return true
++        if (a.isEmpty() || b.isEmpty()) return false
++        if (minOf(a.length, b.length) < FUZZY_MIN_LEN) return false
++        if (a.first() != b.first()) return false
++        return levenshteinLeq(a, b, FUZZY_MAX_DIST)
++    }
++
++    /**
++     * A heard word explained by a word set: exact, or one edit away when both words are 5+ chars and
++     * start with the same letter (transliteration tolerance, not a general near-word match).
++     */
++    private fun wordIn(
++        w: String,
++        s: Set<String>,
++    ): Boolean =
++        w in s ||
++            (
++                w.length >= WORD_FUZZY_MIN_LEN &&
++                    s.any { it.length >= WORD_FUZZY_MIN_LEN && it.first() == w.first() && levenshteinLeq(w, it, 1) }
++            )
++
++    /** Per-candidate popularity for the tie-break. Null views = unknown, not zero. */
++    data class Pop(
++        val views: Long?,
++        val saved: Boolean,
++        val plays: Long,
++    )
++
++    /** One videos-shelf row, used only as a public view-count source; never playable itself. */
++    data class ViewRow(
++        val title: String,
++        val artists: List<String>,
++        val views: Long?,
++        val videoId: String,
++    )
++
++    private val viewsText = Regex("(?i)^\\s*([\\d.,]+)\\s*([KMB]?)\\s+views?\\s*$")
++
++    /** "760M views" -> 760000000; "No views", unparseable or missing -> null. */
++    fun parseViews(text: String?): Long? {
++        if (text == null) return null
++        val m = viewsText.find(text) ?: return null
++        val num = m.groupValues[1].replace(",", "").toDoubleOrNull() ?: return null
++        val mult =
++            when (m.groupValues[2].uppercase()) {
++                "K" -> 1_000L
++                "M" -> 1_000_000L
++                "B" -> 1_000_000_000L
++                else -> 1L
++            }
++        return (num * mult).toLong()
++    }
++
++    /** Extra video-row tags that disqualify a view-count source even when the artist agrees. */
++    private val viewRowBlocked = setOf("lyric", "lyrics", "reupload", "reuploaded", "short", "shorts", "amv", "fmv", "edit", "sped")
++
++    /**
++     * Whether a videos-shelf row may donate its view count: same variant guards as playback
++     * (an unasked live/remix/cover version never donates) plus video-only tags like lyrics/AMV.
++     */
++    private fun viewRowEligible(
++        wanted: String,
++        title: String,
++    ): Boolean {
++        if (isUnaskedVariant(wanted, title)) return false
++        val asked = wanted.split(' ').toSet()
++        val tokens = title.lowercase().split(nonWord).filter { it.isNotEmpty() }
++        return tokens.none { it in viewRowBlocked && it !in asked }
++    }
++
++    /**
++     * Public views for a song candidate: the videos-shelf row must carry the same normalised title,
++     * share at least one artist word, and pass the version guards, so a same-title cover, lyric
++     * video or another artist's upload never donates views. No eligible row -> unknown, not zero.
++     */
++    fun viewsFor(
++        wanted: String,
++        c: Cand,
++        rows: List<ViewRow>,
++    ): Long? {
++        val myTitle = normalize(c.title)
++        val myArtists = c.artists.flatMap { words(it) }.toSet()
++        val donors =
++            rows.filter { r ->
++                viewRowEligible(wanted, r.title) &&
++                    normalize(r.title) == myTitle &&
++                    r.artists.flatMap { words(it) }.any { it in myArtists }
++            }
++        // A donor carrying the candidate's own videoId is the same upload: proven binding.
++        donors.firstOrNull { it.videoId == c.videoId }?.let { return it.views }
++        // Title+artist is only a heuristic binding. Several eligible donors with different counts
++        // (e.g. an official video and an official audio upload) cannot be told apart, so the count
++        // is unknown - never silently the max - and the personal signal decides instead.
++        val distinct = donors.mapNotNull { it.views }.distinct()
++        return if (distinct.size == 1) distinct[0] else null
++    }
++
++    /**
++     * Tie-break between several matching versions of the requested title; popularity never makes a
++     * non-matching song playable. User-confirmed order: personal signals first - a unique saved
++     * (liked/playlisted) track wins, else a unique highest local play count - and public views are
++     * the last resort: a unique highest known count wins only when personal data cannot decide.
++     * Still tied -> null and the caller refuses.
++     */
++    private fun popularityPick(
++        hits: List<Cand>,
++        pop: Map<String, Pop>,
++    ): Cand? {
++        val saved = hits.filter { pop[it.videoId]?.saved == true }
++        if (saved.size == 1) return saved[0]
++        val pool = if (saved.size > 1) saved else hits
++        val withPlays = pool.mapNotNull { h -> pop[h.videoId]?.plays?.takeIf { it > 0 }?.let { h to it } }
++        if (withPlays.isNotEmpty()) {
++            val maxPlays = withPlays.maxOf { it.second }
++            val winners = withPlays.filter { it.second == maxPlays }
++            if (winners.size == 1) return winners[0].first
++        }
++        val withViews = hits.mapNotNull { h -> pop[h.videoId]?.views?.let { h to it } }
++        if (withViews.isNotEmpty()) {
++            val maxViews = withViews.maxOf { it.second }
++            val winners = withViews.filter { it.second == maxViews }
++            if (winners.size == 1) return winners[0].first
++        }
++        return null
++    }
++
++    // ---- Generic random-play request (voice18, approved scope: the exact English phrase only) ----
++
++    /**
++     * True only for the exact generic request "a song" (VoiceCommandParser has already stripped the
++     * leading "play"). Deliberately not a broad set: "song", "music", "anything" and Hindi aliases
++     * were not approved, so they keep the old behavior. Checked AFTER the named-title match, so a
++     * real Liked title can never be hijacked by the generic command.
++     */
++    fun isRandomLikedRequest(wanted: String): Boolean = wanted == "a song"
++
++    /** Liked-songs variant: with a spoken qualifier the album/bracket/artist must agree too. */
++    fun matchLikedQualified(
++        spoken: Spoken,
++        liked: List<Cand>,
++    ): Liked {
++        if (spoken.qualifier.isEmpty()) return matchLiked(spoken.full, liked.map { it.title })
++        val idx = liked.indices.filter { titleHit(spoken, liked[it]) && qualifierSatisfied(spoken.qualifier, liked[it]) }
++        return when (idx.size) {
++            0 -> Liked.None
++            1 -> Liked.Play(idx[0])
++            else -> Liked.Ambiguous(idx.take(5))
++        }
++    }
++}
+diff --git a/media/media3/src/main/java/com/maxrave/media3/voice/VoiceCommandParser.kt b/media/media3/src/main/java/com/maxrave/media3/voice/VoiceCommandParser.kt
+new file mode 100644
+index 0000000..0b858a9
+--- /dev/null
++++ b/media/media3/src/main/java/com/maxrave/media3/voice/VoiceCommandParser.kt
+@@ -0,0 +1,34 @@
++package com.maxrave.media3.voice
++
++/**
++ * Turns what the offline recognizer heard into a search query for [VoiceLikedSongMatcher] via the
++ * media session. Pure Kotlin so it is unit-testable on the JVM.
++ *
++ * The recognizer hears the wake phrase and command as one stream, for example
++ * "hey zora play royalty". The wake phrase and the leading verb are stripped here; the liked-song
++ * qualifier ("from liked songs") is stripped by VoiceLikedSongMatcher itself. An empty remainder
++ * means the user said only the wake phrase, so nothing plays.
++ */
++internal object VoiceCommandParser {
++    const val WAKE_PHRASE = "hey zora"
++
++    private val wakePrefix = Regex("(?i)^\\s*hey\\s+zora\\b[,.!?]?\\s*")
++    private val leadIn =
++        Regex("(?i)^(?:(?:please|plz)\\s+)?(?:(?:play|put on|sunao|bajao|chala(?:o| do)?|start)\\s+)?")
++
++    fun isWake(text: String): Boolean = text.lowercase().contains(WAKE_PHRASE)
++
++    /** Stricter wake acceptance: the recognised text must be exactly the wake phrase (no noise words around it). */
++    fun isWakeOnly(text: String): Boolean = text.trim().lowercase() == WAKE_PHRASE
++
++    private val unknownMarker = Regex("(?i)\\[unk]")
++
++    fun commandFrom(text: String): String =
++        text
++            .replace(unknownMarker, " ")
++            .replace(Regex("\\s+"), " ")
++            .trim()
++            .replace(wakePrefix, "")
++            .replace(leadIn, "")
++            .trim()
++}
+diff --git a/media/media3/src/main/java/com/maxrave/media3/voice/VoiceDiagnostics.kt b/media/media3/src/main/java/com/maxrave/media3/voice/VoiceDiagnostics.kt
+new file mode 100644
+index 0000000..48152cc
+--- /dev/null
++++ b/media/media3/src/main/java/com/maxrave/media3/voice/VoiceDiagnostics.kt
+@@ -0,0 +1,21 @@
++package com.maxrave.media3.voice
++
++/** What the media session did with a voice query (shown on screen, and used to decide pause/resume). */
++internal enum class VoiceOutcome { PROGRESS, PLAYED, NOT_PLAYED }
++
++/**
++ * Fork-added: carries a short, transient status line from the media session (which knows whether a
++ * song matched) to [VoiceListenService] (which shows it on screen). Text only: never stored,
++ * never audio. The sink is set while the listener service runs and cleared when it stops.
++ */
++internal object VoiceDiagnostics {
++    @Volatile
++    var sink: ((String, VoiceOutcome) -> Unit)? = null
++
++    fun report(
++        message: String,
++        outcome: VoiceOutcome,
++    ) {
++        sink?.invoke(message, outcome)
++    }
++}
+diff --git a/media/media3/src/main/java/com/maxrave/media3/voice/VoiceKeywordWake.kt b/media/media3/src/main/java/com/maxrave/media3/voice/VoiceKeywordWake.kt
+new file mode 100644
+index 0000000..695190a
+--- /dev/null
++++ b/media/media3/src/main/java/com/maxrave/media3/voice/VoiceKeywordWake.kt
+@@ -0,0 +1,230 @@
++package com.maxrave.media3.voice
++
++import android.annotation.SuppressLint
++import android.content.res.AssetManager
++import android.media.AudioFormat
++import android.media.AudioManager
++import android.media.AudioRecordingConfiguration
++import android.media.AudioRecord
++import android.media.MediaRecorder
++import android.os.Build
++import android.os.SystemClock
++import com.k2fsa.sherpa.onnx.FeatureConfig
++import com.k2fsa.sherpa.onnx.KeywordSpotter
++import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
++import com.k2fsa.sherpa.onnx.OnlineModelConfig
++import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
++import com.maxrave.logger.Logger
++
++/**
++ * Wake-word detection with the sherpa-onnx streaming keyword spotter (offline, on-device). It
++ * replaces the Vosk phrase grammar for the wake stage only: the grammar always force-fitted
++ * background sound to the phrase. The spotter only reports a keyword from the line(s) in
++ * assets/kws/keywords.txt. Audio stays in memory; nothing is recorded to disk or sent anywhere.
++ *
++ * The trigger threshold and boost in keywords.txt are starting values, NOT measured on the user's
++ * voice or room. Detections are shown in the "Last wake check" notification.
++ */
++internal class VoiceKeywordWake(
++    private val spotter: KeywordSpotter,
++    private val health: VoiceMicHealth? = null,
++) {
++    @Volatile private var running = false
++    private var thread: Thread? = null
++
++    /** Called on the audio thread for each detection; the caller must hop to its own thread. */
++    fun start(
++        onDetect: (keyword: String, tokens: String, timestamps: String) -> Unit,
++        onFault: (String) -> Unit,
++    ) {
++        if (running) return
++        running = true
++        val t =
++            Thread({ loop(onDetect, onFault) }, "voice-kws").also {
++                it.isDaemon = true
++                thread = it
++            }
++        t.start()
++    }
++
++    /** Stops the audio thread and waits briefly so the microphone is free for the next stage. */
++    fun stop() {
++        running = false
++        val t = thread ?: return
++        thread = null
++        try {
++            t.join(1500)
++        } catch (_: InterruptedException) {
++            Thread.currentThread().interrupt()
++        }
++    }
++
++    @SuppressLint("MissingPermission")
++    private fun loop(
++        onDetect: (String, String, String) -> Unit,
++        onFault: (String) -> Unit,
++    ) {
++        var record: AudioRecord? = null
++        var callback: AudioManager.AudioRecordingCallback? = null
++        var stream: com.k2fsa.sherpa.onnx.OnlineStream? = null
++        try {
++            val min = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
++            if (min <= 0) {
++                health?.onFault("audio buffer size $min")
++                onFault("audio buffer size $min")
++                return
++            }
++            record =
++                AudioRecord(
++                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
++                    SAMPLE_RATE,
++                    AudioFormat.CHANNEL_IN_MONO,
++                    AudioFormat.ENCODING_PCM_16BIT,
++                    maxOf(min, SAMPLE_RATE),
++                )
++            if (record.state != AudioRecord.STATE_INITIALIZED) {
++                health?.onFault("microphone not available")
++                onFault("microphone not available")
++                return
++            }
++            stream = spotter.createStream()
++            health?.onRecorderCreated()
++            // Must be registered before startRecording (Android docs, "Sharing audio input").
++            callback = health?.let { registerHealthCallback(record, it) }
++            record.startRecording()
++            var reads = 0
++            val shorts = ShortArray(CHUNK)
++            val floats = FloatArray(CHUNK)
++            while (running) {
++                val n = record.read(shorts, 0, CHUNK)
++                if (n < 0) {
++                    health?.onFault("audio read error $n")
++                    onFault("audio read error $n")
++                    return
++                }
++                if (n == 0) {
++                    Thread.sleep(10)
++                    continue
++                }
++                if (health != null) {
++                    health.onFrame(VoiceMicHealth.peakOf(shorts, n), SystemClock.elapsedRealtime())
++                    if (reads++ % 10 == 0) pollHealth(record, health)
++                }
++                toFloats(shorts, n, floats)
++                stream.acceptWaveform(if (n == CHUNK) floats else floats.copyOf(n), SAMPLE_RATE)
++                while (running && spotter.isReady(stream)) {
++                    spotter.decode(stream)
++                    val r = spotter.getResult(stream)
++                    if (r.keyword.isNotEmpty()) {
++                        spotter.reset(stream)
++                        onDetect(
++                            r.keyword,
++                            r.tokens.joinToString(" "),
++                            r.timestamps.joinToString(", ") { "%.2f".format(it) },
++                        )
++                    }
++                }
++            }
++        } catch (e: Throwable) {
++            health?.onFault("keyword listener failed: ${e.message}")
++            Logger.e(TAG, "keyword listener failed: ${e.message}")
++            onFault("keyword listener failed: ${e.message}")
++        } finally {
++            try {
++                callback?.let { record?.unregisterAudioRecordingCallback(it) }
++            } catch (_: Exception) {
++            }
++            try {
++                record?.stop()
++            } catch (_: Exception) {
++            }
++            try {
++                record?.release()
++            } catch (_: Exception) {
++            }
++            try {
++                stream?.release()
++            } catch (_: Exception) {
++            }
++        }
++    }
++
++    /** Reads what Android says about this recorder (API 29+). Diagnostic only. */
++    @SuppressLint("NewApi")
++    private fun registerHealthCallback(
++        record: AudioRecord,
++        health: VoiceMicHealth,
++    ): AudioManager.AudioRecordingCallback? {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
++        return try {
++            val cb =
++                object : AudioManager.AudioRecordingCallback() {
++                    override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
++                        configs?.firstOrNull { it.clientAudioSessionId == record.audioSessionId }?.let {
++                            health.onSilenced(it.isClientSilenced)
++                            health.onDevice(it.audioDevice?.type)
++                        }
++                    }
++                }
++            record.registerAudioRecordingCallback({ it.run() }, cb)
++            cb
++        } catch (e: Throwable) {
++            Logger.w(TAG, "recording callback unavailable: ${e.message}")
++            null
++        }
++    }
++
++    @SuppressLint("NewApi")
++    private fun pollHealth(
++        record: AudioRecord,
++        health: VoiceMicHealth,
++    ) {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
++        try {
++            record.activeRecordingConfiguration?.let {
++                health.onSilenced(it.isClientSilenced)
++                health.onDevice(it.audioDevice?.type)
++            }
++            health.onDevice(record.routedDevice?.type)
++        } catch (_: Throwable) {
++        }
++    }
++
++    companion object {
++        private const val TAG = "VoiceKeywordWake"
++        const val SAMPLE_RATE = 16000
++        private const val CHUNK = 1600 // 100 ms
++
++        /** PCM16 to the -1..1 floats the spotter expects. */
++        internal fun toFloats(
++            shorts: ShortArray,
++            n: Int,
++            out: FloatArray,
++        ) {
++            for (i in 0 until n) out[i] = shorts[i] / 32768f
++        }
++
++        /** Builds the spotter from assets/kws (model files are fetched and hash-checked in CI). */
++        fun createSpotter(assets: AssetManager): KeywordSpotter {
++            val model =
++                OnlineModelConfig(
++                    transducer =
++                        OnlineTransducerModelConfig(
++                            encoder = "kws/encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
++                            decoder = "kws/decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
++                            joiner = "kws/joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
++                        ),
++                    tokens = "kws/tokens.txt",
++                    numThreads = 1,
++                    modelType = "zipformer2",
++                )
++            val config =
++                KeywordSpotterConfig(
++                    featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
++                    modelConfig = model,
++                    keywordsFile = "kws/keywords.txt",
++                )
++            return KeywordSpotter(assets, config)
++        }
++    }
++}
+diff --git a/media/media3/src/main/java/com/maxrave/media3/voice/VoiceListenService.kt b/media/media3/src/main/java/com/maxrave/media3/voice/VoiceListenService.kt
+new file mode 100644
+index 0000000..8585883
+--- /dev/null
++++ b/media/media3/src/main/java/com/maxrave/media3/voice/VoiceListenService.kt
+@@ -0,0 +1,784 @@
++package com.maxrave.media3.voice
++
++import android.Manifest
++import android.annotation.SuppressLint
++import android.app.Notification
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.app.PendingIntent
++import android.app.Service
++import android.content.ComponentName
++import android.content.Context
++import android.content.Intent
++import android.content.pm.PackageManager
++import android.content.pm.ServiceInfo
++import android.media.AudioManager
++import android.media.ToneGenerator
++import android.os.Bundle
++import android.os.Handler
++import android.os.IBinder
++import android.os.Looper
++import android.os.PowerManager
++import android.os.SystemClock
++import android.widget.Toast
++import androidx.core.app.NotificationCompat
++import androidx.core.app.ServiceCompat
++import androidx.core.content.ContextCompat
++import androidx.media3.common.MediaItem
++import androidx.media3.session.MediaController
++import androidx.media3.session.SessionToken
++import com.maxrave.logger.Logger
++import com.maxrave.media3.service.SimpleMediaService
++import kotlinx.coroutines.flow.MutableStateFlow
++import org.json.JSONObject
++import org.vosk.Model
++import org.vosk.Recognizer
++import org.vosk.android.RecognitionListener
++import org.vosk.android.SpeechService
++import org.vosk.android.StorageService
++
++/**
++ * Fork-added offline "Hey Zora" voice listener. User-started and user-stopped only.
++ *
++ * A microphone-type foreground service: while it runs the system shows a mic indicator and a
++ * persistent notification with a Stop action. Everything is on-device (Vosk, no account, no
++ * network): a grammar recognizer waits for the wake phrase, then a free-form recognizer captures
++ * one command, the text goes through the same media-session searchQuery path Google Assistant
++ * would use, and SimpleMediaSessionCallback plays the matched liked song (or nothing).
++ *
++ * Stock-Android limits disclosed to the user: it does not restart itself after a reboot or a
++ * service kill - re-enable from Settings. Continuous decoding costs battery; the partial wake lock
++ * is what keeps listening alive on a locked screen.
++ */
++class VoiceListenService : Service() {
++    companion object {
++        const val ACTION_START = "com.maxrave.media3.voice.START"
++        const val ACTION_STOP = "com.maxrave.media3.voice.STOP"
++
++        private const val TAG = "VoiceListenService"
++        private const val CHANNEL_ID = "voice_listen"
++        private const val NOTIFICATION_ID = 4242
++        private const val COMMAND_TIMEOUT_MS = 9000L
++        private const val COMMAND_START_DELAY_MS = 350L
++        private const val OUTCOME_TIMEOUT_MS = 20000L
++        private const val WAKE_COOLDOWN_MS = 1500L
++        private const val END_SILENCE_S = 1.2f
++        private const val MAX_UTTERANCE_S = 15.0f
++        private const val COMMAND_LANG = "en-IN"
++
++        /** UI switch state: true only while the service is actually running. */
++        val running = MutableStateFlow(false)
++
++        fun startIntent(context: Context): Intent = Intent(context, VoiceListenService::class.java).setAction(ACTION_START)
++
++        fun stopIntent(context: Context): Intent = Intent(context, VoiceListenService::class.java).setAction(ACTION_STOP)
++    }
++
++    private enum class Stage { LOADING, WAKE, COMMAND }
++
++    private var stage = Stage.LOADING
++    private var loading = false
++    private var consecutiveErrors = 0
++    private var model: Model? = null
++    private var speechService: SpeechService? = null
++    private var spotter: com.k2fsa.sherpa.onnx.KeywordSpotter? = null
++    private var kwsWake: VoiceKeywordWake? = null
++    private val micHealth = VoiceMicHealth()
++    private var wakeLock: PowerManager.WakeLock? = null
++    private var controller: MediaController? = null
++    private var pausedByUs = false
++    private var awaitingOutcome = false
++    private var ignoreWakeUntil = 0L
++
++    /** Bumped on every release; a recognizer's callbacks are only honoured while their id is current. */
++    private var gen = 0
++    private var recognizer: Recognizer? = null
++    private var lastCommandPartial = ""
++    private val handler = Handler(Looper.getMainLooper())
++    private var stopping = false
++
++    private val commandTimeout =
++        Runnable {
++            if (stage == Stage.COMMAND) finishCommandStage(lastCommandPartial)
++        }
++
++    private var commandStart: Runnable? = null
++
++    /** True only after the system confirmed an on-device en-IN pack is installed (checked at startup). */
++    private var onDeviceReady = false
++    private var androidRecognizer: android.speech.SpeechRecognizer? = null
++    private var engineNote = "Vosk"
++
++    private var cueDone = false
++
++    @SuppressLint("NewApi")
++    private fun probeOnDevice() {
++        if (android.os.Build.VERSION.SDK_INT < 33) {
++            engineNote = "Vosk (Android too old for on-device recognizer)"
++            return
++        }
++        try {
++            if (!android.speech.SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
++                engineNote = "Vosk (no on-device recognizer on this phone)"
++                return
++            }
++            val probe = android.speech.SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
++            probe.checkRecognitionSupport(
++                commandIntent(),
++                ContextCompat.getMainExecutor(this),
++                object : android.speech.RecognitionSupportCallback {
++                    override fun onSupportResult(support: android.speech.RecognitionSupport) {
++                        val installed = support.installedOnDeviceLanguages
++                        onDeviceReady = installed.any { it.equals(COMMAND_LANG, ignoreCase = true) || it.startsWith("en-") }
++                        engineNote =
++                            if (onDeviceReady) "on-device Android ($COMMAND_LANG)" else "Vosk (en-IN pack not installed: $installed)"
++                        Logger.w(TAG, "on-device probe: ready=$onDeviceReady installed=$installed")
++                        try { probe.destroy() } catch (_: Exception) {}
++                    }
++
++                    override fun onError(error: Int) {
++                        engineNote = "Vosk (on-device check failed: $error)"
++                        Logger.w(TAG, "on-device probe error $error")
++                        try { probe.destroy() } catch (_: Exception) {}
++                    }
++                },
++            )
++        } catch (e: Throwable) {
++            engineNote = "Vosk (on-device check failed)"
++            Logger.w(TAG, "on-device probe threw: ${e.message}")
++        }
++    }
++
++    private fun commandIntent(): Intent =
++        Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
++            .putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_WEB_SEARCH)
++            .putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE, COMMAND_LANG)
++            .putExtra(android.speech.RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
++            .putExtra(android.speech.RecognizerIntent.EXTRA_MAX_RESULTS, 1)
++            .putExtra(android.speech.RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
++            .putExtra(android.speech.RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
++
++    /** Command stage via the system on-device recognizer. Returns false if it could not start (caller uses Vosk). */
++    @SuppressLint("NewApi")
++    private fun startAndroidRecognizer(myGen: Int): Boolean {
++        if (!onDeviceReady) return false
++        return try {
++            val r = android.speech.SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
++            r.setRecognitionListener(
++                object : android.speech.RecognitionListener {
++                    private fun live() = myGen == gen && !stopping && stage == Stage.COMMAND
++
++                    override fun onResults(results: Bundle?) {
++                        if (!live()) return
++                        val text =
++                            results
++                                ?.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION)
++                                ?.firstOrNull()
++                                .orEmpty()
++                        finishCommandStage(text)
++                    }
++
++                    override fun onError(error: Int) {
++                        if (!live()) return
++                        Logger.w(TAG, "on-device recognizer error $error")
++                                finishCommandStage("")
++                    }
++
++                    override fun onPartialResults(partialResults: Bundle?) {
++                        if (!live()) return
++                        partialResults
++                            ?.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION)
++                            ?.firstOrNull()
++                            ?.let { if (it.isNotEmpty()) lastCommandPartial = it }
++                    }
++
++                    override fun onReadyForSpeech(params: Bundle?) {
++                        if (live()) playCueOnce("onReadyForSpeech")
++                    }
++                    override fun onBeginningOfSpeech() {}
++                    override fun onRmsChanged(rmsdB: Float) {}
++                    override fun onBufferReceived(buffer: ByteArray?) {}
++                    override fun onEndOfSpeech() {}
++                    override fun onEvent(eventType: Int, params: Bundle?) {}
++                },
++            )
++            androidRecognizer = r
++            r.startListening(commandIntent().putExtra(android.speech.RecognizerIntent.EXTRA_PARTIAL_RESULTS, true))
++            handler.postDelayed(commandTimeout, COMMAND_TIMEOUT_MS)
++            true
++        } catch (e: Throwable) {
++            Logger.w(TAG, "on-device start failed: ${e.message}")
++            false
++        }
++    }
++
++    private val outcomeTimeout =
++        Runnable {
++            awaitingOutcome = false
++        }
++
++    /** Forwards a recognizer's callbacks only while it is still the current session (see [gen]). */
++    private inner class SessionListener(
++        private val id: Int,
++    ) : RecognitionListener {
++        private fun live() = id == gen && !stopping
++
++        override fun onPartialResult(hypothesis: String?) {
++            if (live()) this@VoiceListenService.onPartialResult(hypothesis)
++        }
++
++        override fun onResult(hypothesis: String?) {
++            if (live()) this@VoiceListenService.onResult(hypothesis)
++        }
++
++        override fun onFinalResult(hypothesis: String?) {
++            if (live()) this@VoiceListenService.onFinalResult(hypothesis)
++        }
++
++        override fun onError(exception: Exception?) {
++            if (live()) this@VoiceListenService.onError(exception)
++        }
++
++        override fun onTimeout() {
++            if (live()) this@VoiceListenService.onTimeout()
++        }
++    }
++
++    override fun onBind(intent: Intent?): IBinder? = null
++
++    override fun onStartCommand(
++        intent: Intent?,
++        flags: Int,
++        startId: Int,
++    ): Int {
++        when (intent?.action) {
++            ACTION_STOP -> {
++                shutdown()
++                return START_NOT_STICKY
++            }
++            ACTION_START -> {
++                // Launched via startForegroundService() (the Settings toggle), so
++                // startForeground() MUST run before every return path - VoiceStartGate orders
++                // FOREGROUND first. Returning without it was the v3 crash
++                // (ForegroundServiceDidNotStartInTimeException).
++                val steps =
++                    VoiceStartGate.stepsFor(
++                        alreadyRunning = running.value,
++                        modelLoading = loading,
++                        micPermissionGranted = micPermissionGranted(),
++                    )
++                for (step in steps) {
++                    when (step) {
++                        VoiceStartGate.Step.FOREGROUND -> startForegroundWithNotification()
++                        VoiceStartGate.Step.LOAD_MODEL -> {
++                            loading = true
++                            acquireWakeLock()
++                            loadModel()
++                        }
++                        VoiceStartGate.Step.SHUTDOWN -> {
++                            Logger.w(TAG, "start refused: RECORD_AUDIO not granted")
++                            shutdown()
++                        }
++                    }
++                }
++                // User-controlled listener: never auto-restarted by the system after a kill
++                // (stock-Android background-start limits); the user re-enables from Settings.
++                return START_NOT_STICKY
++            }
++            else -> return START_NOT_STICKY
++        }
++    }
++
++    private fun micPermissionGranted(): Boolean =
++        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
++            PackageManager.PERMISSION_GRANTED
++
++    private var stopPending: PendingIntent? = null
++
++    private fun buildNotification(text: String): Notification =
++        NotificationCompat
++            .Builder(this, CHANNEL_ID)
++            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
++            .setContentTitle("Voice listening on")
++            .setContentText(text)
++            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
++            .setOnlyAlertOnce(true)
++            .setOngoing(true)
++            .addAction(0, "Stop", stopPending)
++            .build()
++
++    private fun startForegroundWithNotification() {
++        val nm = getSystemService(NotificationManager::class.java)
++        nm.createNotificationChannel(
++            NotificationChannel(CHANNEL_ID, "Voice listening", NotificationManager.IMPORTANCE_LOW),
++        )
++        stopPending =
++            PendingIntent.getService(
++                this,
++                0,
++                stopIntent(this),
++                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
++            )
++        val notification: Notification = buildNotification("Say \"Hey Zora\", then \"play Royalty\"")
++        ServiceCompat.startForeground(
++            this,
++            NOTIFICATION_ID,
++            notification,
++            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
++        )
++        VoiceDiagnostics.sink = { message, outcome -> handler.post { onVoiceOutcome(message, outcome) } }
++    }
++
++    @SuppressLint("WakelockTimeout")
++    private fun acquireWakeLock() {
++        val pm = getSystemService(PowerManager::class.java)
++        wakeLock =
++            pm
++                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "simpmusic:voiceListen")
++                .apply { acquire() }
++    }
++
++    private fun loadModel() {
++        stage = Stage.LOADING
++        probeOnDevice()
++        StorageService.unpack(
++            this,
++            "model-en-us",
++            "voice-model",
++            { unpacked ->
++                model = unpacked
++                // The wake engine (sherpa-onnx keyword spotter) loads off the main thread.
++                Thread({
++                    try {
++                        val s = VoiceKeywordWake.createSpotter(assets)
++                        handler.post {
++                            loading = false
++                            if (stopping) {
++                                s.release()
++                            } else {
++                                spotter = s
++                                enterWakeStage()
++                            }
++                        }
++                    } catch (e: Throwable) {
++                        Logger.e(TAG, "wake engine load failed: ${e.message}")
++                        handler.post {
++                            loading = false
++                            try {
++                                Toast.makeText(applicationContext, "Wake engine failed to load: ${e.message}", Toast.LENGTH_LONG).show()
++                            } catch (_: Exception) {
++                            }
++                            shutdown()
++                        }
++                    }
++                }, "voice-kws-load").start()
++            },
++            { error ->
++                loading = false
++                Logger.e(TAG, "model unpack failed: ${error.message}")
++                shutdown()
++            },
++        )
++    }
++
++    private fun enterWakeStage() {
++        if (stopping) return
++        releaseSpeech()
++        val sp = spotter ?: return
++        stage = Stage.WAKE
++        lastCommandPartial = ""
++        val myGen = gen
++        val wake = VoiceKeywordWake(sp, micHealth)
++        micHealth.onWakeStart()
++        kwsWake = wake
++        wake.start(
++            onDetect = { keyword, tokens, times -> handler.post { onKeywordDetected(myGen, keyword, tokens, times) } },
++            onFault = { reason -> handler.post { onWakeFault(myGen, reason) } },
++        )
++        // True only here: engine loaded and the wake listener thread is started.
++        running.value = true
++        Logger.w(TAG, "wake stage listening (sherpa keyword spotter)")
++    }
++
++    private fun onKeywordDetected(
++        myGen: Int,
++        keyword: String,
++        tokens: String,
++        times: String,
++    ) {
++        if (stopping || myGen != gen || stage != Stage.WAKE) return
++        if (SystemClock.elapsedRealtime() < ignoreWakeUntil) return
++        enterCommandStage()
++    }
++
++    private fun onWakeFault(
++        myGen: Int,
++        reason: String,
++    ) {
++        if (stopping || myGen != gen || stage != Stage.WAKE) return
++        Logger.e(TAG, "wake listener fault: $reason")
++        micHealth.onFault(reason)
++        handleRecognizerFault("wake listener ($reason)")
++    }
++
++    private fun enterCommandStage() {
++        if (stopping) return
++        if (model == null) return
++        consecutiveErrors = 0
++        stage = Stage.COMMAND
++        lastCommandPartial = ""
++        releaseSpeech()
++        // Pause (instead of lowering the volume) so the mic does not hear the music while the
++        // command is captured. Only what we paused is restored, and only if no voice-chosen track starts.
++        pauseForListening()
++        cueDone = false
++        val myGen = gen
++        val starter =
++            Runnable {
++                commandStart = null
++                if (stopping || stage != Stage.COMMAND || gen != myGen) return@Runnable
++                startCommandRecognizer()
++            }
++        commandStart = starter
++        // The recorder starts after the beep so the beep itself is not decoded as speech.
++        handler.postDelayed(starter, COMMAND_START_DELAY_MS)
++    }
++
++    private fun startCommandRecognizer() {
++        val m = model ?: return
++        if (startAndroidRecognizer(gen)) return
++        try {
++            val rec = Recognizer(m, 16000.0f)
++            try {
++                // Longer end-of-speech silence so a natural pause does not end the command early.
++                rec.setEndpointerDelays(5.0f, END_SILENCE_S, MAX_UTTERANCE_S)
++            } catch (e: Throwable) {
++                Logger.w(TAG, "endpointer delays unavailable: ${e.message}")
++            }
++            recognizer = rec
++            speechService =
++                SpeechService(rec, 16000.0f).also {
++                    it.startListening(SessionListener(gen))
++                }
++            handler.postDelayed(commandTimeout, COMMAND_TIMEOUT_MS)
++            playCueOnce("Vosk listening started")
++            Logger.w(TAG, "command stage listening")
++        } catch (e: Exception) {
++            Logger.e(TAG, "command recognizer failed: ${e.message}")
++            enterWakeStage()
++        }
++    }
++
++    private fun finishCommandStage(rawText: String) {
++        if (stage != Stage.COMMAND) return
++        handler.removeCallbacks(commandTimeout)
++        ignoreWakeUntil = SystemClock.elapsedRealtime() + WAKE_COOLDOWN_MS
++        val text = VoiceQueryGate.clean(rawText)
++        val query = VoiceQueryGate.clean(VoiceCommandParser.commandFrom(text))
++        if (VoiceQueryGate.isCancel(query)) {
++            resumeIfPausedByUs()
++        } else if (text.isNotBlank() && VoiceQueryGate.usable(query)) {
++            awaitingOutcome = true
++            handler.removeCallbacks(outcomeTimeout)
++            handler.postDelayed(outcomeTimeout, OUTCOME_TIMEOUT_MS)
++            sendQuery(query)
++        }
++        enterWakeStage()
++    }
++
++    /** The media session decides what (if anything) plays; this only hands over the heard text. */
++    private fun sendQuery(query: String) {
++        val item =
++            MediaItem
++                .Builder()
++                .setMediaId(MediaItem.DEFAULT_MEDIA_ID)
++                .setRequestMetadata(
++                    MediaItem.RequestMetadata
++                        .Builder()
++                        .setSearchQuery(query)
++                        .build(),
++                ).build()
++        withController { c -> c.setMediaItem(item) }
++    }
++
++    /** Result from the media session: progress text, a track started, or a clear reason nothing did. */
++    private fun onVoiceOutcome(
++        message: String,
++        outcome: VoiceOutcome,
++    ) {
++        if (stopping) return
++        if (!awaitingOutcome) return
++        when (outcome) {
++            VoiceOutcome.PROGRESS -> {}
++            VoiceOutcome.PLAYED -> {
++                awaitingOutcome = false
++                handler.removeCallbacks(outcomeTimeout)
++                pausedByUs = false
++            }
++            VoiceOutcome.NOT_PLAYED -> {
++                // Nothing chosen: stay paused. Only an explicit "cancel"/"resume" restarts old music.
++                awaitingOutcome = false
++                handler.removeCallbacks(outcomeTimeout)
++            }
++        }
++    }
++
++    private fun pauseForListening() {
++        withController { c ->
++            if (c.isPlaying) {
++                c.pause()
++                pausedByUs = true
++            }
++        }
++    }
++
++    /** Puts back only what this listener paused itself; never starts anything that was not playing. */
++    private fun resumeIfPausedByUs() {
++        if (!pausedByUs) return
++        pausedByUs = false
++        withController { c -> c.play() }
++    }
++
++    /** Connects (once) to the app's media session and runs [block] when the controller is ready. */
++    private fun withController(block: (MediaController) -> Unit) {
++        controller?.let {
++            block(it)
++            return
++        }
++        val future =
++            MediaController
++                .Builder(this, SessionToken(this, ComponentName(this, SimpleMediaService::class.java)))
++                .buildAsync()
++        future.addListener(
++            {
++                try {
++                    val c = future.get()
++                    controller = c
++                    block(c)
++                } catch (e: Exception) {
++                    Logger.e(TAG, "media controller connect failed: ${e.message}")
++                }
++            },
++            ContextCompat.getMainExecutor(this),
++        )
++    }
++
++    /** Plays the listening cue once per command, when the recognizer is ready (gain 70 as before, no system volume change). */
++    private fun playCueOnce(reason: String) {
++        if (cueDone || stopping || stage != Stage.COMMAND) return
++        cueDone = true
++        Logger.w(TAG, "listening cue ($reason)")
++        signalListening()
++    }
++
++    private fun signalListening() {
++        try {
++            ToneGenerator(AudioManager.STREAM_MUSIC, 70).apply {
++                startTone(ToneGenerator.TONE_PROP_PROMPT, 400)
++                handler.postDelayed({ release() }, 700)
++            }
++        } catch (e: Exception) {
++            Logger.w(TAG, "beep failed: ${e.message}")
++        }
++    }
++
++    // RecognitionListener (both stages share it; behavior branches on stage)
++
++    private fun onPartialResult(hypothesis: String?) {
++        val text = extractText(hypothesis, "partial")
++        when (stage) {
++            // Wake is decided on the final result only (see onWakeFinal); a partial never opens the mic.
++            Stage.WAKE -> {}
++            Stage.COMMAND -> if (text.isNotEmpty()) lastCommandPartial = text
++            else -> {}
++        }
++    }
++
++    private fun onWakeFinal(hypothesis: String?) {
++        if (SystemClock.elapsedRealtime() < ignoreWakeUntil) return
++        val text = extractText(hypothesis, "text")
++        if (text.isEmpty()) return
++        val words =
++            try {
++                val arr = JSONObject(hypothesis ?: "").optJSONArray("result")
++                if (arr == null) {
++                    null
++                } else {
++                    (0 until arr.length()).map { i ->
++                        val o = arr.getJSONObject(i)
++                        VoiceWakeGate.Word(o.optString("word"), if (o.has("conf")) o.optDouble("conf") else null, o.optDouble("start", 0.0), o.optDouble("end", 0.0))
++                    }
++                }
++            } catch (e: Exception) {
++                null
++            }
++        val verdict = VoiceWakeGate.judge(VoiceCommandParser.WAKE_PHRASE, text, words)
++        when (verdict) {
++            VoiceWakeGate.Verdict.Accept -> enterCommandStage()
++            is VoiceWakeGate.Verdict.Reject ->
++                if (text.contains(VoiceCommandParser.WAKE_PHRASE)) {
++                    // Never log the transcript: the "heard ..." reject reason embeds what the
++                    // recognizer heard. Log the speech-free reasons verbatim, mask that one.
++                    val safeReason = if (verdict.reason.startsWith("heard")) "phrase mismatch" else verdict.reason
++                    Logger.w(TAG, "wake rejected: $safeReason")
++                }
++        }
++    }
++
++    private fun onResult(hypothesis: String?) {
++        if (stage == Stage.WAKE) onWakeFinal(hypothesis)
++        if (stage == Stage.COMMAND) {
++            val text = extractText(hypothesis, "text")
++            if (text.isNotEmpty()) finishCommandStage(text)
++        }
++    }
++
++    private fun onFinalResult(hypothesis: String?) {
++        if (stage == Stage.WAKE) onWakeFinal(hypothesis)
++        if (stage == Stage.COMMAND) {
++            val text = extractText(hypothesis, "text")
++            finishCommandStage(if (text.isNotEmpty()) text else lastCommandPartial)
++        }
++    }
++
++    private fun onError(exception: Exception?) {
++        Logger.e(TAG, "recognizer error: ${exception?.message}")
++        handleRecognizerFault("error")
++    }
++
++    private fun onTimeout() {
++        Logger.w(TAG, "recognizer timeout")
++        handleRecognizerFault("timeout")
++    }
++
++    /**
++     * Back to the wake stage after a fault, but bounded: after
++     * [VoiceStartGate.MAX_CONSECUTIVE_ERRORS] faults in a row (e.g. a dead mic path) the listener
++     * shuts down instead of spinning a re-init loop that would burn battery.
++     */
++    private fun handleRecognizerFault(kind: String) {
++        if (stopping || stage == Stage.LOADING) return
++        consecutiveErrors += 1
++        if (consecutiveErrors >= VoiceStartGate.MAX_CONSECUTIVE_ERRORS) {
++            Logger.e(TAG, "stopping after $consecutiveErrors consecutive recognizer ${kind}s")
++            shutdown()
++        } else {
++            enterWakeStage()
++        }
++    }
++
++    private fun extractText(
++        json: String?,
++        key: String,
++    ): String =
++        try {
++            JSONObject(json ?: "").optString(key, "")
++        } catch (e: Exception) {
++            ""
++        }
++
++    private fun releaseSpeech() {
++        // Invalidate the old recognizer's callbacks first: SpeechService.stop() makes its thread post
++        // one last onFinalResult after this returns, which must never be read as the next stage's text.
++        gen += 1
++        handler.removeCallbacks(commandTimeout)
++        commandStart?.let { handler.removeCallbacks(it) }
++        commandStart = null
++        try {
++            speechService?.stop()
++            speechService?.shutdown()
++        } catch (e: Exception) {
++            Logger.w(TAG, "speech release: ${e.message}")
++        }
++        speechService = null
++        try {
++            kwsWake?.stop()
++        } catch (e: Exception) {
++            Logger.w(TAG, "keyword wake stop: ${e.message}")
++        }
++        kwsWake = null
++        try {
++            recognizer?.close()
++        } catch (e: Exception) {
++            Logger.w(TAG, "recognizer close: ${e.message}")
++        }
++        recognizer = null
++        try {
++            androidRecognizer?.cancel()
++            androidRecognizer?.destroy()
++        } catch (e: Throwable) {
++            Logger.w(TAG, "android recognizer release: ${e.message}")
++        }
++        androidRecognizer = null
++    }
++
++    private fun shutdown() {
++        if (stopping) return
++        stopping = true
++        VoiceDiagnostics.sink = null
++        handler.removeCallbacks(outcomeTimeout)
++        releaseSpeech()
++        try {
++            spotter?.release()
++        } catch (e: Exception) {
++            Logger.w(TAG, "spotter release: ${e.message}")
++        }
++        spotter = null
++        try {
++            model?.close()
++        } catch (e: Exception) {
++            Logger.w(TAG, "model close: ${e.message}")
++        }
++        model = null
++        try {
++            controller?.release()
++        } catch (e: Exception) {
++            Logger.w(TAG, "controller release: ${e.message}")
++        }
++        controller = null
++        try {
++            wakeLock?.takeIf { it.isHeld }?.release()
++        } catch (e: Exception) {
++            Logger.w(TAG, "wakelock release: ${e.message}")
++        }
++        wakeLock = null
++        running.value = false
++        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
++        stopSelf()
++    }
++
++    override fun onDestroy() {
++        if (!stopping) {
++            stopping = true
++            VoiceDiagnostics.sink = null
++            handler.removeCallbacks(outcomeTimeout)
++            releaseSpeech()
++            try {
++                spotter?.release()
++            } catch (e: Exception) {
++                Logger.w(TAG, "spotter release: ${e.message}")
++            }
++            spotter = null
++            try {
++                model?.close()
++            } catch (e: Exception) {
++                Logger.w(TAG, "model close: ${e.message}")
++            }
++            model = null
++            try {
++                controller?.release()
++            } catch (e: Exception) {
++                Logger.w(TAG, "controller release: ${e.message}")
++            }
++            controller = null
++            try {
++                wakeLock?.takeIf { it.isHeld }?.release()
++            } catch (e: Exception) {
++                Logger.w(TAG, "wakelock release: ${e.message}")
++            }
++            wakeLock = null
++            running.value = false
++        }
++        super.onDestroy()
++    }
++}
+diff --git a/media/media3/src/main/java/com/maxrave/media3/voice/VoiceMicHealth.kt b/media/media3/src/main/java/com/maxrave/media3/voice/VoiceMicHealth.kt
+new file mode 100644
+index 0000000..a694144
+--- /dev/null
++++ b/media/media3/src/main/java/com/maxrave/media3/voice/VoiceMicHealth.kt
+@@ -0,0 +1,121 @@
++package com.maxrave.media3.voice
++
++/**
++ * Diagnostic only. Collects what the wake listener's microphone is actually doing so the on-screen
++ * status does not rely on "listening ON" alone. It never changes behaviour: no retries, no restarts.
++ * Numbers only, no audio is kept.
++ */
++internal class VoiceMicHealth {
++    private val lock = Any()
++    private val frames = ArrayDeque<Pair<Long, Int>>() // (time ms, peak of that read)
++    private var silenced: Boolean? = null
++    private var deviceType: Int? = null
++    private var wakeStarts = 0
++    private var lastFault: String? = null
++
++    fun onWakeStart() {
++        synchronized(lock) { wakeStarts += 1 }
++    }
++
++    fun onFrame(
++        peak: Int,
++        nowMs: Long,
++    ) {
++        synchronized(lock) {
++            frames.addLast(nowMs to peak)
++            prune(nowMs)
++        }
++    }
++
++    /** Null means Android has not told us. */
++    fun onSilenced(value: Boolean?) {
++        synchronized(lock) {
++            if (value != null) silenced = value
++        }
++    }
++
++    fun onDevice(type: Int?) {
++        synchronized(lock) {
++            if (type != null) deviceType = type
++        }
++    }
++
++    fun onFault(reason: String) {
++        synchronized(lock) { lastFault = reason }
++    }
++
++    /** A new AudioRecord starts with no knowledge of the previous one. */
++    fun onRecorderCreated() {
++        synchronized(lock) {
++            silenced = null
++            deviceType = null
++        }
++    }
++
++    private fun prune(nowMs: Long) {
++        while (frames.isNotEmpty() && nowMs - frames.first().first > WINDOW_MS) frames.removeFirst()
++    }
++
++    fun report(
++        stageName: String,
++        wakeListenerRunning: Boolean,
++        nowMs: Long,
++    ): String =
++        synchronized(lock) {
++            prune(nowMs)
++            val n = frames.size
++            val peak = frames.maxOfOrNull { it.second } ?: 0
++            val audio =
++                when {
++                    !wakeListenerRunning -> "Wake microphone is paused in this stage"
++                    n == 0 -> "No audio reads in the last 5 s"
++                    peak == 0 -> "Audio reads in last 5 s: $n, every sample was zero"
++                    else -> "Audio reads in last 5 s: $n, loudest sample $peak of 32767"
++                }
++            val sil =
++                when (silenced) {
++                    true -> "Android reports the capture is silenced (cause not identified)"
++                    false -> "Android reports the capture is not silenced"
++                    null -> "Silence state: not reported by Android"
++                }
++            buildString {
++                append("Stage: ").append(stageName).append(", wake listener starts since ON: ").append(wakeStarts).append('\n')
++                append(audio).append('\n')
++                append(sil).append('\n')
++                append("Input device: ").append(deviceName(deviceType))
++                lastFault?.let { append('\n').append("Last wake listener fault: ").append(it) }
++            }
++        }
++
++    companion object {
++        const val WINDOW_MS = 5000L
++
++        fun peakOf(
++            shorts: ShortArray,
++            n: Int,
++        ): Int {
++            var peak = 0
++            for (i in 0 until n) {
++                val v = shorts[i].toInt()
++                val a = if (v < 0) -v else v // -32768 gives 32768, which is fine here
++                if (a > peak) peak = a
++            }
++            return peak
++        }
++
++        /** Names for android.media.AudioDeviceInfo.TYPE_* values (kept numeric so tests run on the JVM). */
++        fun deviceName(type: Int?): String =
++            when (type) {
++                null -> "unknown"
++                15 -> "built-in microphone"
++                7 -> "Bluetooth SCO headset"
++                8 -> "Bluetooth A2DP"
++                26 -> "Bluetooth LE headset"
++                3 -> "wired headset"
++                4 -> "wired headphones"
++                11 -> "USB device"
++                22 -> "USB headset"
++                else -> "other (type $type)"
++            }
++    }
++}
+diff --git a/media/media3/src/main/java/com/maxrave/media3/voice/VoiceQueryGate.kt b/media/media3/src/main/java/com/maxrave/media3/voice/VoiceQueryGate.kt
+new file mode 100644
+index 0000000..d1e8503
+--- /dev/null
++++ b/media/media3/src/main/java/com/maxrave/media3/voice/VoiceQueryGate.kt
+@@ -0,0 +1,32 @@
++package com.maxrave.media3.voice
++
++/**
++ * Content checks on recognised text before anything is allowed to play. Pure Kotlin so it is
++ * unit-testable on the JVM. Fail closed: when the text does not look like a song request, the
++ * answer is "do nothing", never "guess".
++ */
++internal object VoiceQueryGate {
++    private val unk = Regex("(?i)\\[unk]")
++    private val spaces = Regex("\\s+")
++    private val filler =
++        setOf("the", "a", "an", "uh", "um", "umm", "hmm", "huh", "oh", "ah", "hey", "ben", "zora", "play", "and", "to", "of", "is", "it", "i")
++    private val cancelPhrases = setOf("cancel", "never mind", "nevermind", "resume", "continue")
++    private const val MAX_WORDS = 12
++
++    /** Drops the recognizer's unknown-word markers and tidies spaces. */
++    fun clean(text: String): String = text.replace(unk, " ").replace(spaces, " ").trim()
++
++    fun isCancel(query: String): Boolean = clean(query).lowercase().trimEnd('.', '!', '?') in cancelPhrases
++
++    /**
++     * True when [query] could plausibly be a song request: not empty, not a long run of noise, and
++     * at least one real word that is not just a filler word. A single title such as "Royalty" passes.
++     */
++    fun usable(query: String): Boolean {
++        val words = clean(query).split(' ').filter { it.isNotEmpty() }
++        if (words.isEmpty() || words.size > MAX_WORDS) return false
++        return words.any { w ->
++            w.lowercase() !in filler && w.count { it.isLetterOrDigit() } >= 2
++        }
++    }
++}
+diff --git a/media/media3/src/main/java/com/maxrave/media3/voice/VoiceStartGate.kt b/media/media3/src/main/java/com/maxrave/media3/voice/VoiceStartGate.kt
+new file mode 100644
+index 0000000..ec15714
+--- /dev/null
++++ b/media/media3/src/main/java/com/maxrave/media3/voice/VoiceStartGate.kt
+@@ -0,0 +1,33 @@
++package com.maxrave.media3.voice
++
++/**
++ * Pure decision logic for [VoiceListenService]'s ACTION_START handling, kept Android-free so unit
++ * tests can pin the crash-critical invariant: the service is launched with
++ * startForegroundService(), so startForeground() must run before EVERY return path. In v3 the
++ * re-entry guard (and the permission-denied path) returned first, which is exactly the
++ * ForegroundServiceDidNotStartInTimeException the user hit on Android 16.
++ */
++object VoiceStartGate {
++    enum class Step { FOREGROUND, LOAD_MODEL, SHUTDOWN }
++
++    /**
++     * Ordered steps for one ACTION_START intent. FOREGROUND, when returned, is always first;
++     * whatever follows, the foreground contract is satisfied before anything else runs.
++     */
++    fun stepsFor(
++        alreadyRunning: Boolean,
++        modelLoading: Boolean,
++        micPermissionGranted: Boolean,
++    ): List<Step> =
++        when {
++            // Re-entry (toggle tapped again while running or while the model unpacks):
++            // satisfy the foreground contract, change nothing else.
++            alreadyRunning || modelLoading -> listOf(Step.FOREGROUND)
++            // Refused, but still after foregrounding so the started service is closed cleanly.
++            !micPermissionGranted -> listOf(Step.FOREGROUND, Step.SHUTDOWN)
++            else -> listOf(Step.FOREGROUND, Step.LOAD_MODEL)
++        }
++
++    /** Consecutive recognizer faults tolerated before the listener shuts itself down. */
++    const val MAX_CONSECUTIVE_ERRORS = 3
++}
+diff --git a/media/media3/src/main/java/com/maxrave/media3/voice/VoiceWakeGate.kt b/media/media3/src/main/java/com/maxrave/media3/voice/VoiceWakeGate.kt
+new file mode 100644
+index 0000000..15c75c2
+--- /dev/null
++++ b/media/media3/src/main/java/com/maxrave/media3/voice/VoiceWakeGate.kt
+@@ -0,0 +1,65 @@
++package com.maxrave.media3.voice
++
++/**
++ * Accepts a wake only from a FINAL recognizer result, never from a streaming partial. A grammar
++ * recognizer force-fits nearby speech to the wake phrase, so the checks here are what stands between
++ * background talk and an open microphone: the text must be exactly the phrase, every word must carry
++ * a confidence at or above [MIN_CONFIDENCE], and the spoken span must have a plausible length.
++ *
++ * The thresholds are starting values chosen without real recordings. They are NOT measured against
++ * the user's voice or against background speech; every rejection is reported with its reason so the
++ * values can be tuned from phone evidence.
++ */
++internal object VoiceWakeGate {
++    const val MIN_CONFIDENCE = 0.80
++    const val MIN_SPAN_SECONDS = 0.30
++    const val MAX_SPAN_SECONDS = 1.60
++
++    data class Word(
++        val word: String,
++        val conf: Double?,
++        val start: Double,
++        val end: Double,
++    )
++
++    sealed interface Verdict {
++        object Accept : Verdict
++
++        data class Reject(
++            val reason: String,
++        ) : Verdict
++    }
++
++    fun judge(
++        phrase: String,
++        text: String,
++        words: List<Word>?,
++    ): Verdict {
++        val heard = text.trim().lowercase()
++        if (heard != phrase) return Verdict.Reject("heard \"$heard\"")
++        val expected = phrase.split(' ')
++        if (words == null || words.size != expected.size) return Verdict.Reject("no word timings")
++        if (words.map { it.word.lowercase() } != expected) return Verdict.Reject("words differ")
++        if (words.any { it.conf == null }) return Verdict.Reject("conf missing")
++        val low = words.minOf { it.conf ?: 0.0 }
++        if (low < MIN_CONFIDENCE) return Verdict.Reject("low confidence ${"%.2f".format(low)}")
++        val span = words.last().end - words.first().start
++        if (span < MIN_SPAN_SECONDS || span > MAX_SPAN_SECONDS) return Verdict.Reject("span ${"%.2f".format(span)}s")
++        return Verdict.Accept
++    }
++
++    /** One-line, text-only account of a wake-stage final: exact words, per-word confidence and timing. */
++    fun describe(
++        text: String,
++        words: List<Word>?,
++    ): String {
++        if (words == null) return "text \"$text\", no word list"
++        val parts =
++            words.joinToString(" | ") {
++                val c = it.conf?.let { v -> "%.2f".format(v) } ?: "missing"
++                "${it.word} conf $c ${"%.2f".format(it.start)}-${"%.2f".format(it.end)}s"
++            }
++        val span = if (words.isEmpty()) "none" else "%.2fs".format(words.last().end - words.first().start)
++        return "text \"$text\": $parts, span $span"
++    }
++}
+diff --git a/media/media3/src/test/java/com/maxrave/media3/service/callback/VoiceLikedSongMatcherTest.kt b/media/media3/src/test/java/com/maxrave/media3/service/callback/VoiceLikedSongMatcherTest.kt
+new file mode 100644
+index 0000000..8ba5d9b
+--- /dev/null
++++ b/media/media3/src/test/java/com/maxrave/media3/service/callback/VoiceLikedSongMatcherTest.kt
+@@ -0,0 +1,54 @@
++package com.maxrave.media3.service.callback
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Test
++
++class VoiceLikedSongMatcherTest {
++    private val titles = listOf("Royalty", "Night Changes", "Royalty Free Beats", "Royals")
++
++    @Test
++    fun exactTitlePlays() {
++        assertEquals(0, VoiceLikedSongMatcher.resolve("Royalty", titles))
++    }
++
++    @Test
++    fun likedSongsQualifierIsStripped() {
++        assertEquals(0, VoiceLikedSongMatcher.resolve("Royalty from liked songs", titles))
++        assertEquals(0, VoiceLikedSongMatcher.resolve("Royalty in my favourites", titles))
++        assertEquals(0, VoiceLikedSongMatcher.resolve("Royalty on favorites", titles))
++    }
++
++    @Test
++    fun matchingIsCaseInsensitive() {
++        assertEquals(1, VoiceLikedSongMatcher.resolve("night changes from liked songs", titles))
++    }
++
++    @Test
++    fun bareLikedSongsRequestDoesNotPlay() {
++        assertNull(VoiceLikedSongMatcher.resolve("play from liked songs", titles))
++        assertNull(VoiceLikedSongMatcher.resolve("liked songs", titles))
++    }
++
++    @Test
++    fun ambiguousQueryDoesNotPlay() {
++        assertNull(VoiceLikedSongMatcher.resolve("royal", titles))
++    }
++
++    @Test
++    fun uniquePartialMatchPlays() {
++        assertEquals(1, VoiceLikedSongMatcher.resolve("changes", titles))
++    }
++
++    @Test
++    fun unknownSongDoesNotPlay() {
++        assertNull(VoiceLikedSongMatcher.resolve("unknown track from liked songs", titles))
++    }
++
++    @Test
++    fun diagnosticCandidatesListAmbiguousTitles() {
++        assertEquals(listOf("Royalty", "Royalty Free Beats", "Royals"), VoiceLikedSongMatcher.candidates("royal", titles))
++        assertEquals("royalty", VoiceLikedSongMatcher.cleaned("Royalty from liked songs"))
++        assertEquals(emptyList<String>(), VoiceLikedSongMatcher.candidates("liked songs", titles))
++    }
++}
+diff --git a/media/media3/src/test/java/com/maxrave/media3/service/callback/VoiceOnlineDecisionTest.kt b/media/media3/src/test/java/com/maxrave/media3/service/callback/VoiceOnlineDecisionTest.kt
+new file mode 100644
+index 0000000..a7beb12
+--- /dev/null
++++ b/media/media3/src/test/java/com/maxrave/media3/service/callback/VoiceOnlineDecisionTest.kt
+@@ -0,0 +1,248 @@
++package com.maxrave.media3.service.callback
++
++import com.maxrave.media3.service.callback.VoiceTitleMatcher.Cand
++import com.maxrave.media3.service.callback.VoiceTitleMatcher.Online
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/** Pure-logic regressions for the phone failure "chammak challo ... from Ra.One played a Bihari version". */
++class VoiceOnlineDecisionTest {
++    private val vishal = Cand("Chammak Challo", listOf("Vishal-Shekhar", "Akon", "Hamsika Iyer"), "Ra-One", "VS")
++    private val bihari = Cand("Chammak Challo", listOf("Dhanraj Banchor"), "Chammak Challo", "BH")
++    private val mani = Cand("Chammak Challo", listOf("Mani The Music"), "Chammak Challo", "MM")
++    private val bracketOnly = Cand("Chammak Challo (From \"Ra.One\")", listOf("Someone"), null, "BR")
++
++    private fun decide(q: String, vararg r: Cand) = VoiceTitleMatcher.decideOnline(VoiceTitleMatcher.parse(q), r.toList())
++
++    @Test
++    fun parseSplitsMovieQualifier() {
++        val s = VoiceTitleMatcher.parse("chammak challo from ra one")
++        assertEquals("chammak challo", s.title)
++        assertEquals(listOf("ra", "1"), s.qualifier)
++        assertEquals(listOf("ra", "1"), VoiceTitleMatcher.parse("Chammak Challo from Ra.One").qualifier)
++    }
++
++    @Test
++    fun movieQualifierPicksTheRightVersionNotTheBihariOne() {
++        assertEquals(Online.Play("VS"), decide("chammak challo from ra one", bihari, mani, vishal))
++        assertEquals(Online.Play("BR"), decide("chammak challo from ra one", bihari, bracketOnly))
++    }
++
++    @Test
++    fun movieQualifierWithNoMatchingVersionRefuses() {
++        assertTrue(decide("chammak challo from ra one", bihari, mani) is Online.Refuse)
++    }
++
++    @Test
++    fun titleOnlyWithSeveralSameTitleVersionsRefuses() {
++        assertTrue(decide("chammak challo", vishal, mani, bihari) is Online.Refuse)
++        assertTrue(decide("chammak challo", bihari, vishal) is Online.Refuse)
++    }
++
++    @Test
++    fun titleOnlyPlaysOnlyWhenSingleHitIsFirstResult() {
++        val other = Cand("Another Song", listOf("X"), "Y", "OT")
++        assertEquals(Online.Play("VS"), decide("chammak challo", vishal, other))
++        assertTrue(decide("chammak challo", other, vishal) is Online.Refuse)
++    }
++
++    @Test
++    fun artistSpokenSelectsThatArtist() {
++        assertEquals(Online.Play("VS"), decide("chammak challo by vishal shekhar", vishal, bihari))
++        assertTrue(decide("chammak challo by nobody", vishal, bihari) is Online.Refuse)
++    }
++
++    @Test
++    fun unaskedVariantNeverPlays() {
++        val slowed = Cand("Chammak Challo (Slowed)", listOf("DJ"), "x", "SL")
++        assertTrue(decide("chammak challo", slowed) is Online.Refuse)
++    }
++
++    @Test
++    fun likedQualifiedChecksAlbum() {
++        val liked = listOf(bihari, vishal)
++        val s = VoiceTitleMatcher.parse("chammak challo from ra one")
++        assertEquals(VoiceTitleMatcher.Liked.Play(1), VoiceTitleMatcher.matchLikedQualified(s, liked))
++        assertEquals(
++            VoiceTitleMatcher.Liked.None,
++            VoiceTitleMatcher.matchLikedQualified(s, listOf(bihari)),
++        )
++        // no qualifier: unchanged behaviour (two same titles = ambiguous)
++        assertTrue(
++            VoiceTitleMatcher.matchLikedQualified(VoiceTitleMatcher.parse("chammak challo"), liked) is VoiceTitleMatcher.Liked.Ambiguous,
++        )
++    }
++
++    // ---- voice15: romanised spelling tolerance + popularity tie-break ----
++
++    private val keshaw = Cand("Chammak Chhallo", listOf("Keshaw Sahu"), "Chhammak Chhallo", "KS")
++
++    private fun decidePop(
++        q: String,
++        pop: Map<String, VoiceTitleMatcher.Pop>,
++        vararg r: Cand,
++    ) = VoiceTitleMatcher.decideOnline(VoiceTitleMatcher.parse(q), r.toList(), pop)
++
++    private fun popOf(
++        views: Long?,
++        saved: Boolean,
++        plays: Long,
++    ) = VoiceTitleMatcher.Pop(views, saved, plays)
++
++    @Test
++    fun transliterationPlaysSingleFuzzyHit() {
++        // The phone failure: heard "chhammak chhallo", only "Chammak Challo" exists.
++        assertEquals(Online.Play("VS"), decide("chhammak chhallo", vishal))
++        assertEquals(Online.Play("VS"), decide("chammak challo", vishal))
++    }
++
++    @Test
++    fun transliterationPicksHighestPublicViews() {
++        val pop = mapOf("VS" to popOf(760_000_000L, false, 0), "KS" to popOf(null, false, 0))
++        assertEquals(Online.Play("VS"), decidePop("chhammak chhallo", pop, keshaw, vishal))
++    }
++
++    @Test
++    fun personalBeatsPublicViews() {
++        // Confirmed priority: liked/playlist and listening history decide before public views.
++        val savedBeatsViews = mapOf("VS" to popOf(760_000_000L, false, 0), "KS" to popOf(null, true, 0))
++        assertEquals(Online.Play("KS"), decidePop("chhammak chhallo", savedBeatsViews, vishal, keshaw))
++        val playsBeatViews = mapOf("VS" to popOf(760_000_000L, false, 0), "KS" to popOf(null, false, 3))
++        assertEquals(Online.Play("KS"), decidePop("chhammak chhallo", playsBeatViews, vishal, keshaw))
++    }
++
++    @Test
++    fun equalViewsFallBackToSaved() {
++        val pop = mapOf("VS" to popOf(760_000_000L, false, 0), "KS" to popOf(760_000_000L, true, 0))
++        assertEquals(Online.Play("KS"), decidePop("chhammak chhallo", pop, vishal, keshaw))
++    }
++
++    @Test
++    fun unknownViewsFallBackToLocalPlays() {
++        val pop = mapOf("VS" to popOf(null, false, 0), "KS" to popOf(null, false, 3))
++        assertEquals(Online.Play("KS"), decidePop("chhammak chhallo", pop, vishal, keshaw))
++    }
++
++    @Test
++    fun unresolvedTieStillRefuses() {
++        val pop = mapOf("VS" to popOf(null, false, 2), "KS" to popOf(null, false, 2))
++        assertTrue(decidePop("chhammak chhallo", pop, vishal, keshaw) is Online.Refuse)
++        assertTrue(decidePop("chhammak chhallo", emptyMap(), vishal, keshaw) is Online.Refuse)
++    }
++
++    @Test
++    fun popularityNeverPromotesNonMatchingSong() {
++        // A hugely popular unrelated title is not even a hit, so views cannot rescue it.
++        val other = Cand("Some Other Song", listOf("Famous Artist"), "Big", "OS")
++        val pop = mapOf("OS" to popOf(9_000_000_000L, true, 99))
++        assertTrue(decidePop("chhammak chhallo", pop, other, vishal, keshaw) !is Online.Play ||
++            (decidePop("chhammak chhallo", pop, other, vishal, keshaw) as Online.Play).videoId != "OS")
++    }
++
++    @Test
++    fun shortTitleStaysExact() {
++        // 7-char titles: "royalty" vs "loyalty" are one edit apart and must NOT match.
++        val loyalty = Cand("Loyalty", listOf("X"), "Y", "LY")
++        assertTrue(decide("royalty", loyalty) is Online.Refuse)
++        assertEquals(Online.Play("LY"), decide("loyalty", loyalty))
++    }
++
++    @Test
++    fun fuzzyStillRefusesUnaskedVariant() {
++        val slowed = Cand("Chammak Challo (Slowed)", listOf("DJ"), "x", "SL")
++        assertTrue(decide("chhammak chhallo", slowed) is Online.Refuse)
++    }
++
++    @Test
++    fun fuzzyMovieQualifierStillPicksRightVersion() {
++        assertEquals(Online.Play("VS"), decide("chhammak chhallo from ra one", bihari, mani, vishal))
++    }
++
++    @Test
++    fun fuzzyArtistQualifiedPlays() {
++        assertEquals(Online.Play("VS"), decide("chhammak chhallo by vishal shekhar", vishal, keshaw))
++    }
++
++    @Test
++    fun parseViewsText() {
++        assertEquals(760_000_000L, VoiceTitleMatcher.parseViews("760M views"))
++        assertEquals(1_200_000_000L, VoiceTitleMatcher.parseViews("1.2B views"))
++        assertEquals(54_000L, VoiceTitleMatcher.parseViews("54K views"))
++        assertEquals(1L, VoiceTitleMatcher.parseViews("1 view"))
++        assertEquals(23_456L, VoiceTitleMatcher.parseViews("23,456 views"))
++        assertEquals(null, VoiceTitleMatcher.parseViews("No views"))
++        assertEquals(null, VoiceTitleMatcher.parseViews(null))
++        assertEquals(null, VoiceTitleMatcher.parseViews("4:06"))
++    }
++
++    @Test
++    fun viewsForRequiresSameTitleAndArtistOverlap() {
++        val rows =
++            listOf(
++                VoiceTitleMatcher.ViewRow("Chammak Challo", listOf("Akon", "Vishal-Shekhar", "Hamsika Iyer"), 760_000_000L, "VID-VS"),
++                VoiceTitleMatcher.ViewRow("Chammak Challo", listOf("Some DJ"), 999_000_000L, "VID-DJ"),
++                VoiceTitleMatcher.ViewRow("Chammak Chhallo", listOf("Keshaw Sahu"), 12_000L, "VID-KS"),
++            )
++        assertEquals(760_000_000L, VoiceTitleMatcher.viewsFor("chhammak chhallo", vishal, rows))
++        assertEquals(12_000L, VoiceTitleMatcher.viewsFor("chhammak chhallo", keshaw, rows))
++    }
++
++    @Test
++    fun viewsForRefusesVariantAndLyricVideos() {
++        val rows =
++            listOf(
++                VoiceTitleMatcher.ViewRow("Chammak Challo (Live)", listOf("Vishal-Shekhar"), 900_000_000L, "VID-LIVE"),
++                VoiceTitleMatcher.ViewRow("Chammak Challo (Cover)", listOf("Akon"), 5_000_000L, "VID-COVER"),
++                VoiceTitleMatcher.ViewRow("Chammak Challo Lyrics Video", listOf("Akon"), 300_000_000L, "VID-LYR"),
++                VoiceTitleMatcher.ViewRow("CHAMMAK CHALLO | Anime Dance [AMV/Edit]", listOf("OximeFx"), 189_000L, "VID-AMV"),
++                VoiceTitleMatcher.ViewRow("Chammak Challo", listOf("Akon", "Vishal-Shekhar", "Hamsika Iyer"), 760_000_000L, "VID-VS"),
++            )
++        // Only the plain official video donates; live/cover/lyric/AMV versions never do.
++        assertEquals(760_000_000L, VoiceTitleMatcher.viewsFor("chhammak chhallo", vishal, rows))
++    }
++
++    @Test
++    fun onlyVariantVideosMeansViewsUnknown() {
++        val rows =
++            listOf(
++                VoiceTitleMatcher.ViewRow("Chammak Challo (Slowed)", listOf("Vishal-Shekhar"), 900_000_000L, "VID-SLOW"),
++                VoiceTitleMatcher.ViewRow("Chammak Challo (Lyrics)", listOf("Akon"), 300_000_000L, "VID-LYR2"),
++            )
++        assertEquals(null, VoiceTitleMatcher.viewsFor("chhammak chhallo", vishal, rows))
++        // Unknown views -> the personal signal decides instead of an invented popularity.
++        val pop = mapOf("VS" to popOf(null, false, 4), "KS" to popOf(null, false, 1))
++        assertEquals(Online.Play("VS"), decidePop("chhammak chhallo", pop, keshaw, vishal))
++    }
++
++    @Test
++    fun conflictingDonorsMeanViewsUnknown() {
++        // Official video + official audio upload, same title and artist, different counts:
++        // no proof which count belongs to the song, so views stay unknown and personal decides.
++        val rows =
++            listOf(
++                VoiceTitleMatcher.ViewRow("Chammak Challo", listOf("Akon", "Vishal-Shekhar"), 760_000_000L, "VID-VS"),
++                VoiceTitleMatcher.ViewRow("Chammak Challo", listOf("Vishal-Shekhar"), 48_000_000L, "VID-AUDIO"),
++            )
++        assertEquals(null, VoiceTitleMatcher.viewsFor("chhammak chhallo", vishal, rows))
++        // Agreeing duplicates are fine.
++        val same =
++            listOf(
++                VoiceTitleMatcher.ViewRow("Chammak Challo", listOf("Akon", "Vishal-Shekhar"), 760_000_000L, "VID-VS"),
++                VoiceTitleMatcher.ViewRow("Chammak Challo", listOf("Vishal-Shekhar"), 760_000_000L, "VID-DUP"),
++            )
++        assertEquals(760_000_000L, VoiceTitleMatcher.viewsFor("chhammak chhallo", vishal, same))
++    }
++
++    @Test
++    fun ownVideoIdDonorIsAProvenBinding() {
++        // A row carrying the candidate's own videoId is the same upload: use it even when
++        // other eligible donors disagree.
++        val rows =
++            listOf(
++                VoiceTitleMatcher.ViewRow("Chammak Challo", listOf("Akon", "Vishal-Shekhar"), 760_000_000L, "VID-OTHER"),
++                VoiceTitleMatcher.ViewRow("Chammak Challo", listOf("Vishal-Shekhar"), 48_000_000L, "VS"),
++            )
++        assertEquals(48_000_000L, VoiceTitleMatcher.viewsFor("chhammak chhallo", vishal, rows))
++    }
++}
+diff --git a/media/media3/src/test/java/com/maxrave/media3/service/callback/VoiceRandomLikedTest.kt b/media/media3/src/test/java/com/maxrave/media3/service/callback/VoiceRandomLikedTest.kt
+new file mode 100644
+index 0000000..b458ea8
+--- /dev/null
++++ b/media/media3/src/test/java/com/maxrave/media3/service/callback/VoiceRandomLikedTest.kt
+@@ -0,0 +1,48 @@
++package com.maxrave.media3.service.callback
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * Pins the voice18 generic-request gate: only the exact phrase "a song" (what remains after
++ * VoiceCommandParser strips the leading "play") may trigger a random Liked play. Everything else,
++ * including near-misses and unapproved aliases, must keep the old behavior.
++ */
++class VoiceRandomLikedTest {
++    @Test
++    fun exactPhraseIsAccepted() {
++        assertTrue(VoiceTitleMatcher.isRandomLikedRequest("a song"))
++    }
++
++    @Test
++    fun nearMissesAndUnapprovedAliasesAreRejected() {
++        // Not the approved exact phrase: these must NOT random-play.
++        assertFalse(VoiceTitleMatcher.isRandomLikedRequest("song"))
++        assertFalse(VoiceTitleMatcher.isRandomLikedRequest("a songs"))
++        assertFalse(VoiceTitleMatcher.isRandomLikedRequest("music"))
++        assertFalse(VoiceTitleMatcher.isRandomLikedRequest("anything"))
++        assertFalse(VoiceTitleMatcher.isRandomLikedRequest("something"))
++        assertFalse(VoiceTitleMatcher.isRandomLikedRequest("gaana"))
++        assertFalse(VoiceTitleMatcher.isRandomLikedRequest("kuch bhi"))
++        assertFalse(VoiceTitleMatcher.isRandomLikedRequest(""))
++    }
++
++    @Test
++    fun realTitlesKeepTheirNormalPath() {
++        // A named request must never be treated as the generic one, even when it shares a word.
++        assertFalse(VoiceTitleMatcher.isRandomLikedRequest("royalty"))
++        assertFalse(VoiceTitleMatcher.isRandomLikedRequest("song 2"))
++        assertFalse(VoiceTitleMatcher.isRandomLikedRequest("write this down a song"))
++    }
++
++    @Test
++    fun parserOutputForPlayASongIsTheGenericPhrase() {
++        // The command parser strips the leading verb: "hey zora play a song" reaches the matcher
++        // as exactly "a song"; other phrasings do not.
++        assertEquals("a song", VoiceTitleMatcher.parse("a song").full)
++        assertTrue(VoiceTitleMatcher.isRandomLikedRequest(VoiceTitleMatcher.parse("a song").full))
++        assertFalse(VoiceTitleMatcher.isRandomLikedRequest(VoiceTitleMatcher.parse("play some music").full))
++    }
++}
+diff --git a/media/media3/src/test/java/com/maxrave/media3/service/callback/VoiceTitleMatcherTest.kt b/media/media3/src/test/java/com/maxrave/media3/service/callback/VoiceTitleMatcherTest.kt
+new file mode 100644
+index 0000000..7647462
+--- /dev/null
++++ b/media/media3/src/test/java/com/maxrave/media3/service/callback/VoiceTitleMatcherTest.kt
+@@ -0,0 +1,99 @@
++package com.maxrave.media3.service.callback
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class VoiceTitleMatcherTest {
++    private val liked = listOf("Royalty (feat. Chris)", "Chammak Challo", "Blinding Lights", "Blinding Lights (Remix)", "Believer")
++
++    @Test
++    fun normalizeDropsBracketsAndPunctuation() {
++        assertEquals("royalty", VoiceTitleMatcher.normalize("Royalty (feat. Chris)"))
++        assertEquals("don t stop", VoiceTitleMatcher.normalize("Don't Stop!"))
++    }
++
++    @Test
++    fun qualifierIsStripped() {
++        assertEquals("royalty", VoiceTitleMatcher.wantedFrom("Royalty from my liked songs"))
++    }
++
++    @Test
++    fun singleWordTitleMatchesExactly() {
++        assertEquals(VoiceTitleMatcher.Liked.Play(0), VoiceTitleMatcher.matchLiked("royalty", liked))
++    }
++
++    @Test
++    fun exactBeatsContains() {
++        assertEquals(VoiceTitleMatcher.Liked.Play(2), VoiceTitleMatcher.matchLiked("blinding lights", liked))
++    }
++
++    @Test
++    fun ambiguousPartIsNotPlayed() {
++        val r = VoiceTitleMatcher.matchLiked("lights", listOf("Blinding Lights", "City Lights"))
++        assertTrue(r is VoiceTitleMatcher.Liked.Ambiguous)
++    }
++
++    @Test
++    fun unknownAndTooShortNeverPlay() {
++        assertEquals(VoiceTitleMatcher.Liked.None, VoiceTitleMatcher.matchLiked("phonk", liked))
++        assertEquals(VoiceTitleMatcher.Liked.None, VoiceTitleMatcher.matchLiked("", liked))
++        assertEquals(VoiceTitleMatcher.Liked.None, VoiceTitleMatcher.matchLiked("ben", listOf("Ben 10 Theme")))
++    }
++
++    @Test
++    fun onlineAcceptsClearMatch() {
++        assertTrue(VoiceTitleMatcher.acceptOnline("chammak challo", "Chammak Challo", listOf("Akon")))
++        assertTrue(VoiceTitleMatcher.acceptOnline("royalty by egzod", "Royalty (feat. Neoni)", listOf("EGZOD", "Maestro Chives")))
++    }
++
++    @Test
++    fun onlineRejectsUnrelatedAndLongTitles() {
++        assertFalse(VoiceTitleMatcher.acceptOnline("chammak challo", "Phonk Drift Mix", listOf("DJ X")))
++        assertFalse(VoiceTitleMatcher.acceptOnline("royalty", "Royalty Free Music Medley Of Many Songs Vol 3", listOf("Any")))
++        assertFalse(VoiceTitleMatcher.acceptOnline("ben", "Ben", listOf("Michael Jackson")))
++    }
++
++    @Test
++    fun variantsAreRejectedUnlessAsked() {
++        assertFalse(VoiceTitleMatcher.isExact("royalty", "Royalty (Cover)"))
++        assertFalse(VoiceTitleMatcher.acceptOnline("royalty", "Royalty (Slowed + Reverb)", listOf("Someone")))
++        assertTrue(VoiceTitleMatcher.isExact("royalty", "Royalty (feat. Neoni)"))
++    }
++
++    @Test
++    fun wrongArtistIsRejected() {
++        assertFalse(VoiceTitleMatcher.acceptOnline("royalty by egzod", "Royalty", listOf("Other Artist")))
++    }
++
++    @Test
++    fun heardArtistDetection() {
++        assertFalse(VoiceTitleMatcher.heardArtist("royalty", "Royalty (feat. X)"))
++        assertTrue(VoiceTitleMatcher.heardArtist("royalty by egzod", "Royalty"))
++    }
++
++    @Test
++    fun originalBeatsRemixWhenRemixNotAsked() {
++        val l = listOf("Royalty (Remix)", "Royalty", "Royalty (Cover)")
++        assertEquals(VoiceTitleMatcher.Liked.Play(1), VoiceTitleMatcher.matchLiked("royalty", l))
++    }
++
++    @Test
++    fun remixOnlyLikedDoesNotPlayForPlainRequest() {
++        assertEquals(VoiceTitleMatcher.Liked.None, VoiceTitleMatcher.matchLiked("royalty", listOf("Royalty (Remix)")))
++    }
++
++    @Test
++    fun requestedVariantPlaysThatVariantNotTheOriginal() {
++        val l = listOf("Royalty", "Royalty (Remix)")
++        assertEquals(VoiceTitleMatcher.Liked.Play(1), VoiceTitleMatcher.matchLiked("royalty remix", l))
++        assertEquals(VoiceTitleMatcher.Liked.None, VoiceTitleMatcher.matchLiked("royalty remix", listOf("Royalty")))
++    }
++
++    @Test
++    fun noQueryNeverMatches() {
++        assertEquals(VoiceTitleMatcher.Liked.None, VoiceTitleMatcher.matchLiked(VoiceTitleMatcher.wantedFrom("[unk]"), liked))
++        assertEquals(VoiceTitleMatcher.Liked.None, VoiceTitleMatcher.matchLiked("", liked))
++    }
++}
+diff --git a/media/media3/src/test/java/com/maxrave/media3/voice/VoiceCommandParserTest.kt b/media/media3/src/test/java/com/maxrave/media3/voice/VoiceCommandParserTest.kt
+new file mode 100644
+index 0000000..3d6cd5b
+--- /dev/null
++++ b/media/media3/src/test/java/com/maxrave/media3/voice/VoiceCommandParserTest.kt
+@@ -0,0 +1,48 @@
++package com.maxrave.media3.voice
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class VoiceCommandParserTest {
++    @Test
++    fun wakeDetection() {
++        assertTrue(VoiceCommandParser.isWake("hey zora"))
++        assertTrue(VoiceCommandParser.isWake("Hey Zora play something"))
++        assertFalse(VoiceCommandParser.isWake("play ben e king"))
++        assertFalse(VoiceCommandParser.isWake(""))
++    }
++
++    @Test
++    fun stripsWakeAndVerb() {
++        assertEquals("royalty", VoiceCommandParser.commandFrom("hey zora play royalty"))
++        assertEquals("royalty", VoiceCommandParser.commandFrom("Hey Zora, play royalty"))
++        assertEquals("royalty", VoiceCommandParser.commandFrom("hey zora please play royalty"))
++        assertEquals("royalty", VoiceCommandParser.commandFrom("hey zora royalty"))
++    }
++
++    @Test
++    fun keepsLikedSongsQualifierForMatcher() {
++        assertEquals(
++            "royalty from liked songs",
++            VoiceCommandParser.commandFrom("hey zora play royalty from liked songs"),
++        )
++    }
++
++    @Test
++    fun wakeOnlyIsEmpty() {
++        assertEquals("", VoiceCommandParser.commandFrom("hey zora"))
++        assertEquals("", VoiceCommandParser.commandFrom("  hey zora  "))
++    }
++
++    @Test
++    fun noWakeKeepsWholeUtterance() {
++        assertEquals("royalty", VoiceCommandParser.commandFrom("royalty"))
++    }
++
++    @Test
++    fun doesNotStripPlayInsideTitle() {
++        assertEquals("play date", VoiceCommandParser.commandFrom("hey zora play play date"))
++    }
++}
+diff --git a/media/media3/src/test/java/com/maxrave/media3/voice/VoiceKeywordWakeTest.kt b/media/media3/src/test/java/com/maxrave/media3/voice/VoiceKeywordWakeTest.kt
+new file mode 100644
+index 0000000..c7f4528
+--- /dev/null
++++ b/media/media3/src/test/java/com/maxrave/media3/voice/VoiceKeywordWakeTest.kt
+@@ -0,0 +1,36 @@
++package com.maxrave.media3.voice
++
++import java.io.File
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class VoiceKeywordWakeTest {
++    private val assets = File("src/main/assets/kws")
++
++    @Test
++    fun convertsPcm16ToUnitFloats() {
++        val out = FloatArray(4)
++        VoiceKeywordWake.toFloats(shortArrayOf(0, 16384, -32768, 32767), 4, out)
++        assertEquals(0f, out[0], 0f)
++        assertEquals(0.5f, out[1], 0f)
++        assertEquals(-1f, out[2], 0f)
++        assertTrue(out[3] < 1f && out[3] > 0.999f)
++    }
++
++    @Test
++    fun keywordLineIsOneKeywordWithKnownTokensAndSaneThresholds() {
++        val lines = File(assets, "keywords.txt").readLines().filter { it.isNotBlank() }
++        assertEquals("exactly one wake keyword", 1, lines.size)
++        val parts = lines[0].trim().split(' ')
++        val tokens = parts.filter { !it.startsWith(":") && !it.startsWith("#") }
++        val known = File(assets, "tokens.txt").readLines().map { it.substringBefore(' ') }.toSet()
++        assertTrue("tokens missing from tokens.txt: ${tokens.filter { it !in known }}", tokens.all { it in known })
++        // The tokens must spell HEY ZORA, nothing else.
++        assertEquals("HEY ZORA", tokens.joinToString("").replace("\u2581", " ").trim())
++        val score = parts.first { it.startsWith(":") }.drop(1).toFloat()
++        val threshold = parts.first { it.startsWith("#") }.drop(1).toFloat()
++        assertTrue(score in 0.5f..4f)
++        assertTrue(threshold in 0.1f..0.9f)
++    }
++}
+diff --git a/media/media3/src/test/java/com/maxrave/media3/voice/VoiceMicHealthTest.kt b/media/media3/src/test/java/com/maxrave/media3/voice/VoiceMicHealthTest.kt
+new file mode 100644
+index 0000000..8686f4f
+--- /dev/null
++++ b/media/media3/src/test/java/com/maxrave/media3/voice/VoiceMicHealthTest.kt
+@@ -0,0 +1,66 @@
++package com.maxrave.media3.voice
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class VoiceMicHealthTest {
++    @Test
++    fun peakOfHandlesNegativesAndMinValue() {
++        assertEquals(0, VoiceMicHealth.peakOf(shortArrayOf(0, 0, 0), 3))
++        assertEquals(300, VoiceMicHealth.peakOf(shortArrayOf(10, -300, 200), 3))
++        assertEquals(32768, VoiceMicHealth.peakOf(shortArrayOf(-32768), 1))
++        assertEquals(10, VoiceMicHealth.peakOf(shortArrayOf(10, 9999), 1)) // only n samples count
++    }
++
++    @Test
++    fun noReadsIsReportedAsNoReadsNotAsSilence() {
++        val h = VoiceMicHealth()
++        val r = h.report("wake", true, 10_000)
++        assertTrue(r, r.contains("No audio reads in the last 5 s"))
++        assertTrue(r, r.contains("not reported by Android"))
++    }
++
++    @Test
++    fun zeroSamplesAreReportedAsZeroWithoutNamingACause() {
++        val h = VoiceMicHealth()
++        for (t in 0 until 10) h.onFrame(0, 1_000L + t * 100)
++        val r = h.report("wake", true, 2_000)
++        assertTrue(r, r.contains("10, every sample was zero"))
++        assertTrue(r, !r.contains("muted"))
++    }
++
++    @Test
++    fun oldReadsAgeOutOfTheFiveSecondWindow() {
++        val h = VoiceMicHealth()
++        h.onFrame(5000, 0)
++        h.onFrame(100, 4_000)
++        val r = h.report("wake", true, 6_000)
++        assertTrue(r, r.contains("reads in last 5 s: 1, loudest sample 100"))
++    }
++
++    @Test
++    fun silencedFlagAndDeviceAreShownAsReported() {
++        val h = VoiceMicHealth()
++        h.onSilenced(true)
++        h.onDevice(8)
++        h.onWakeStart()
++        h.onWakeStart()
++        h.onFault("audio read error -3")
++        val r = h.report("wake", true, 0)
++        assertTrue(r, r.contains("silenced (cause not identified)"))
++        assertTrue(r, r.contains("Input device: Bluetooth A2DP"))
++        assertTrue(r, r.contains("starts since ON: 2"))
++        assertTrue(r, r.contains("fault: audio read error -3"))
++        h.onSilenced(null) // unknown does not erase a known value
++        assertTrue(h.report("wake", true, 0).contains("silenced (cause"))
++        h.onRecorderCreated() // a new recorder resets it
++        assertTrue(h.report("wake", true, 0).contains("Silence state: not reported"))
++    }
++
++    @Test
++    fun pausedStageSaysSo() {
++        val r = VoiceMicHealth().report("command", false, 0)
++        assertTrue(r, r.contains("paused in this stage"))
++    }
++}
+diff --git a/media/media3/src/test/java/com/maxrave/media3/voice/VoiceQueryGateTest.kt b/media/media3/src/test/java/com/maxrave/media3/voice/VoiceQueryGateTest.kt
+new file mode 100644
+index 0000000..14c2597
+--- /dev/null
++++ b/media/media3/src/test/java/com/maxrave/media3/voice/VoiceQueryGateTest.kt
+@@ -0,0 +1,54 @@
++package com.maxrave.media3.voice
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class VoiceQueryGateTest {
++    @Test
++    fun cleanStripsUnknownMarkers() {
++        assertEquals("royalty", VoiceQueryGate.clean("[unk] royalty [unk]"))
++        assertEquals("", VoiceQueryGate.clean("[unk] [UNK]"))
++    }
++
++    @Test
++    fun parserStripsUnknownBeforeWake() {
++        assertEquals("royalty", VoiceCommandParser.commandFrom("[unk] hey zora play royalty"))
++        assertEquals("", VoiceCommandParser.commandFrom("[unk]"))
++    }
++
++    @Test
++    fun singleWordTitleIsUsable() {
++        assertTrue(VoiceQueryGate.usable("royalty"))
++        assertTrue(VoiceQueryGate.usable("chammak challo"))
++    }
++
++    @Test
++    fun noiseAndFillerAreNotUsable() {
++        assertFalse(VoiceQueryGate.usable(""))
++        assertFalse(VoiceQueryGate.usable("[unk]"))
++        assertFalse(VoiceQueryGate.usable("the"))
++        assertFalse(VoiceQueryGate.usable("uh um"))
++        assertFalse(VoiceQueryGate.usable("a b c d e f g h i j k l m n"))
++    }
++
++    @Test
++    fun cancelWords() {
++        assertTrue(VoiceQueryGate.isCancel("never mind"))
++        assertTrue(VoiceQueryGate.isCancel("Cancel."))
++        assertFalse(VoiceQueryGate.isCancel("cancel culture song"))
++    }
++
++    @Test
++    fun wakeOnlyIsStrict() {
++        assertTrue(VoiceCommandParser.isWakeOnly(" Hey Zora "))
++        assertFalse(VoiceCommandParser.isWakeOnly("[unk] hey zora"))
++        assertFalse(VoiceCommandParser.isWakeOnly("hey zora play"))
++    }
++
++    @Test
++    fun stopIsNotCancel() {
++        assertFalse(VoiceQueryGate.isCancel("stop"))
++    }
++}
+diff --git a/media/media3/src/test/java/com/maxrave/media3/voice/VoiceStartGateTest.kt b/media/media3/src/test/java/com/maxrave/media3/voice/VoiceStartGateTest.kt
+new file mode 100644
+index 0000000..71382e4
+--- /dev/null
++++ b/media/media3/src/test/java/com/maxrave/media3/voice/VoiceStartGateTest.kt
+@@ -0,0 +1,61 @@
++package com.maxrave.media3.voice
++
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++/**
++ * Regression tests for the v3 crash (ForegroundServiceDidNotStartInTimeException): every
++ * ACTION_START path must foreground the service before doing anything else.
++ */
++class VoiceStartGateTest {
++    @Test
++    fun freshStartForegroundsThenLoadsModel() {
++        assertEquals(
++            listOf(VoiceStartGate.Step.FOREGROUND, VoiceStartGate.Step.LOAD_MODEL),
++            VoiceStartGate.stepsFor(alreadyRunning = false, modelLoading = false, micPermissionGranted = true),
++        )
++    }
++
++    @Test
++    fun retapWhileModelLoadsStillForegrounds() {
++        // v3 bug: this path returned WITHOUT foregrounding. The "loading" signal was the stage
++        // field's initial value, so even the very first tap took it - crash on every tap.
++        assertEquals(
++            listOf(VoiceStartGate.Step.FOREGROUND),
++            VoiceStartGate.stepsFor(alreadyRunning = false, modelLoading = true, micPermissionGranted = true),
++        )
++    }
++
++    @Test
++    fun alreadyRunningOnlyReforegrounds() {
++        assertEquals(
++            listOf(VoiceStartGate.Step.FOREGROUND),
++            VoiceStartGate.stepsFor(alreadyRunning = true, modelLoading = false, micPermissionGranted = true),
++        )
++    }
++
++    @Test
++    fun deniedPermissionForegroundsBeforeShutdown() {
++        // v3 bug: shutdown without foregrounding - same crash class.
++        assertEquals(
++            listOf(VoiceStartGate.Step.FOREGROUND, VoiceStartGate.Step.SHUTDOWN),
++            VoiceStartGate.stepsFor(alreadyRunning = false, modelLoading = false, micPermissionGranted = false),
++        )
++    }
++
++    @Test
++    fun foregroundLeadsEveryPath() {
++        for (running in listOf(true, false)) {
++            for (loading in listOf(true, false)) {
++                for (granted in listOf(true, false)) {
++                    val steps = VoiceStartGate.stepsFor(running, loading, granted)
++                    assertEquals(
++                        "foreground must lead every path for ($running, $loading, $granted)",
++                        VoiceStartGate.Step.FOREGROUND,
++                        steps.first(),
++                    )
++                }
++            }
++        }
++    }
++}
+diff --git a/media/media3/src/test/java/com/maxrave/media3/voice/VoiceWakeGateTest.kt b/media/media3/src/test/java/com/maxrave/media3/voice/VoiceWakeGateTest.kt
+new file mode 100644
+index 0000000..d417d62
+--- /dev/null
++++ b/media/media3/src/test/java/com/maxrave/media3/voice/VoiceWakeGateTest.kt
+@@ -0,0 +1,42 @@
++package com.maxrave.media3.voice
++
++import com.maxrave.media3.voice.VoiceWakeGate.Verdict
++import com.maxrave.media3.voice.VoiceWakeGate.Word
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class VoiceWakeGateTest {
++    private val good = listOf(Word("hey", 1.0, 0.10, 0.35), Word("zora", 0.95, 0.35, 0.70))
++
++    @Test
++    fun acceptsExactPhraseWithGoodConfidenceAndSpan() {
++        assertEquals(Verdict.Accept, VoiceWakeGate.judge("hey zora", "hey zora", good))
++    }
++
++    @Test
++    fun rejectsNoiseWordsLowConfidenceBadSpanAndMissingTimings() {
++        assertTrue(VoiceWakeGate.judge("hey zora", "hey [unk]", good) is Verdict.Reject)
++        assertTrue(VoiceWakeGate.judge("hey zora", "hey zora", null) is Verdict.Reject)
++        assertTrue(VoiceWakeGate.judge("hey zora", "hey zora", listOf(Word("hey", 1.0, 0.1, 0.3), Word("zora", 0.5, 0.3, 0.7))) is Verdict.Reject)
++        assertTrue(VoiceWakeGate.judge("hey zora", "hey zora", listOf(Word("hey", 1.0, 0.1, 0.15), Word("zora", 1.0, 0.15, 0.20))) is Verdict.Reject)
++        assertTrue(VoiceWakeGate.judge("hey zora", "hey zora", listOf(Word("hey", 1.0, 0.0, 1.0), Word("zora", 1.0, 1.0, 2.5))) is Verdict.Reject)
++        assertTrue(VoiceWakeGate.judge("hey zora", "so hey zora", good) is Verdict.Reject)
++    }
++
++    @Test
++    fun missingConfidenceIsReportedAsMissingNotAsZero() {
++        val w = listOf(Word("hey", null, 0.10, 0.35), Word("zora", 0.95, 0.35, 0.70))
++        val v = VoiceWakeGate.judge("hey zora", "hey zora", w)
++        assertEquals(Verdict.Reject("conf missing"), v)
++        assertTrue(VoiceWakeGate.describe("hey zora", w).contains("conf missing"))
++    }
++
++    @Test
++    fun describeShowsEveryWordAndSpan() {
++        val text = VoiceWakeGate.describe("hey zora", good)
++        assertTrue(text.contains("hey conf 1.00 0.10-0.35s"))
++        assertTrue(text.contains("zora conf 0.95 0.35-0.70s"))
++        assertTrue(text.contains("span 0.60s"))
++    }
++}
+diff --git a/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/models/YTItem.kt b/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/models/YTItem.kt
+index ae7baa6..0b012a0 100644
+--- a/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/models/YTItem.kt
++++ b/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/models/YTItem.kt
+@@ -46,6 +46,8 @@ data class SongItem(
+     val counterpart: SongItem? = null,
+     /** A broadcast on air right now, from the row's LIVE chip. False also means "the row did not say". */
+     val isLive: Boolean = false,
++    /** Localized view-count text ("760M views") when the row carried one (videos shelf); null otherwise. */
++    val views: String? = null,
+ ) : YTItem() {
+     override val shareLink: String
+         get() = "https://simpmusic.org/app/watch?v=$id"
+diff --git a/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/pages/SearchPage.kt b/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/pages/SearchPage.kt
+index beabcbc..57e299d 100644
+--- a/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/pages/SearchPage.kt
++++ b/service/kotlinYtmusicScraper/src/commonMain/kotlin/com/maxrave/kotlinytmusicscraper/pages/SearchPage.kt
+@@ -20,6 +20,8 @@ data class SearchResult(
+ )
+ 
+ object SearchPage {
++    private val viewsRun = Regex("(?i)^\\s*[\\d.,]+\\s*[KMB]?\\s+views?\\s*$")
++
+     fun toPodcast(renderer: MusicResponsiveListItemRenderer?): PodcastItem? {
+         return if (renderer == null) {
+             null
+@@ -121,6 +123,7 @@ object SearchPage {
+                         thumbnails = renderer.thumbnail.musicThumbnailRenderer.thumbnail,
+                         musicVideoType = renderer.musicVideoType,
+                         isLive = renderer.isLive,
++                        views = secondaryLine.flatten().firstOrNull { viewsRun.matches(it.text) }?.text?.trim(),
+                     )
+                 }
+ 

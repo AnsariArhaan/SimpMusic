@@ -1,4 +1,4 @@
-name: Build reviewed 2.6.0 base, Zora and liked-sort updates
+name: Build 2.7.0 Zora + liked-sort update
 on:
   workflow_dispatch:
     inputs:
@@ -34,11 +34,11 @@ jobs:
           root=pathlib.Path(os.environ['GITHUB_WORKSPACE']); out=root/'prepared'; variant=os.environ['VARIANT']
           assert variant in ['base','voice','sort','voicesort']
           out.mkdir(exist_ok=True)
-          subprocess.run(['git','fetch','--no-tags','https://github.com/maxrave-dev/SimpMusic.git','140673ab2f2b83d5a2264d3a5f51f1dce3ab6b05'],check=True)
-          with subprocess.Popen(['git','archive','140673ab2f2b83d5a2264d3a5f51f1dce3ab6b05'],stdout=subprocess.PIPE) as p:
+          subprocess.run(['git','fetch','--no-tags','https://github.com/maxrave-dev/SimpMusic.git','30a8614ab5849f0d7f33b29b8292c04a532d5898'],check=True)
+          with subprocess.Popen(['git','archive','30a8614ab5849f0d7f33b29b8292c04a532d5898'],stdout=subprocess.PIPE) as p:
            subprocess.run(['tar','-x','-C',str(out)],stdin=p.stdout,check=True); assert p.wait()==0
           subprocess.run(['git','clone','--filter=blob:none','--no-checkout','https://github.com/maxrave-dev/core.git',str(out/'core')],check=True)
-          subprocess.run(['git','checkout','--detach','8413a257cbe45d102a9f101f2760e35b549e4d9e'],cwd=out/'core',check=True)
+          subprocess.run(['git','checkout','--detach','36db877b583bd262f70d716bb5db81366c9dd256'],cwd=out/'core',check=True)
           # Same personal application ID and signing key for both alternative builds.
           p=out/'androidApp/build.gradle.kts';s=p.read_text();anchor='    buildTypes {'
           assert s.count(anchor)==1
@@ -55,16 +55,25 @@ jobs:
                       applicationIdSuffix = ".dev"
                       versionNameSuffix = "-'''+('base' if variant=='base' else ('sort' if variant=='sort' else ('zorasort' if variant=='voicesort' else 'zora')))+'''"
                       signingConfig = signingConfigs.getByName("voiceTest")''');p.write_text(s)
-          p=out/'gradle/libs.versions.toml';s=p.read_text();assert 'version-code = "63"' in s;assert 'commonsIo = "2.5"' in s
-          s=s.replace('version-code = "63"','version-code = "'+('66' if variant=='base' else ('68' if variant=='sort' else ('69' if variant=='voicesort' else '67')))+'"').replace('commonsIo = "2.5"','commonsIo = "2.22.0"');p.write_text(s)
+          p=out/'gradle/libs.versions.toml';s=p.read_text();assert 'version-code = "64"' in s;assert 'commonsIo = "2.5"' in s
+          s=s.replace('version-code = "64"','version-code = "'+('66' if variant=='base' else ('68' if variant=='sort' else ('70' if variant=='voicesort' else '67')))+'"').replace('commonsIo = "2.5"','commonsIo = "2.22.0"');p.write_text(s)
           p=out/'gradle.properties';s=p.read_text().replace('isFullBuild=true','isFullBuild=false');assert 'isFullBuild=false' in s;p.write_text(s)
           # Preserve the existing personal-fork compatibility fix. No official signature is forged.
           p=out/'androidApp/src/main/java/com/maxrave/simpmusic/MainActivity.kt';s=p.read_text();line='        if (!BuildConfig.DEBUG) viewModel.checkOfficialBuild(packageName, signingCertSha256())\n';assert s.count(line)==1;s=s.replace(line,'');p.write_text(s)
           if variant in ('voice','voicesort'):
            # Exact existing voice18 changes, with only two moved resource/settings anchors adapted.
-           files=['androidApp/src/main/AndroidManifest.xml','composeApp/src/androidMain/kotlin/com/maxrave/simpmusic/expect/ui/VoiceListening.android.kt','composeApp/src/commonMain/kotlin/com/maxrave/simpmusic/expect/ui/VoiceListening.kt','composeApp/src/jvmMain/kotlin/com/maxrave/simpmusic/expect/ui/VoiceListening.jvm.kt']
+           files=['composeApp/src/androidMain/kotlin/com/maxrave/simpmusic/expect/ui/VoiceListening.android.kt','composeApp/src/commonMain/kotlin/com/maxrave/simpmusic/expect/ui/VoiceListening.kt','composeApp/src/jvmMain/kotlin/com/maxrave/simpmusic/expect/ui/VoiceListening.jvm.kt']
            for f in files:
             src=root/f;dest=out/f;dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(src.read_bytes())
+           import tempfile
+           subprocess.run(['git','fetch','--no-tags','https://github.com/maxrave-dev/SimpMusic.git','140673ab2f2b83d5a2264d3a5f51f1dce3ab6b05'],check=True,cwd=root)
+           mf='androidApp/src/main/AndroidManifest.xml'
+           td=tempfile.mkdtemp();base=pathlib.Path(td)/'base.xml';fork=pathlib.Path(td)/'fork.xml'
+           base.write_bytes(subprocess.run(['git','show','140673ab2f2b83d5a2264d3a5f51f1dce3ab6b05:'+mf],check=True,capture_output=True,cwd=root).stdout)
+           fork.write_bytes((root/mf).read_bytes())
+           r=subprocess.run(['git','merge-file','-p',str(out/mf),str(base),str(fork)],capture_output=True)
+           assert r.returncode==0,'manifest merge conflict'
+           (out/mf).write_bytes(r.stdout)
            p=out/'composeApp/src/commonMain/kotlin/com/maxrave/simpmusic/ui/screen/other/CreditScreen.kt';s=p.read_text();anchor='        // App description';assert s.count(anchor)==1
            s=s.replace(anchor,'        Text(text = stringResource(Res.string.voice_mod_credit), style = typo().bodyMedium)\n        Spacer(modifier = Modifier.height(20.dp))\n\n'+anchor);p.write_text(s)
            p=out/'composeApp/src/commonMain/composeResources/values/strings.xml';s=p.read_text();assert s.count('</resources>')==1
@@ -72,12 +81,12 @@ jobs:
            p=out/'composeApp/src/commonMain/kotlin/com/maxrave/simpmusic/ui/screen/home/SettingScreen.kt';s=p.read_text();anchor='import com.maxrave.simpmusic.expect.ui.LoginSyncDialog';assert s.count(anchor)==1;s=s.replace(anchor,'import com.maxrave.simpmusic.expect.ui.VoiceListeningSettingGroup\n'+anchor)
            anchor='        item(key = "discord") {';assert s.count(anchor)==1;s=s.replace(anchor,'        item(key = "voiceListening") {\n            VoiceListeningSettingGroup()\n        }\n'+anchor);p.write_text(s)
            # Explicit voice18 core patch list (self-contained; no longer regexed from any workflow text).
-           paths=['patches/'+n for n in ['voice-liked-search.patch','voice-wakeword-listener.patch','voice-diagnostics.patch','voice-fixes.patch','voice-liked-import.patch','voice-matching-wake.patch','voice-wake-diagnostics.patch','voice-sherpa-wake.patch','voice-mic-health.patch','voice-command-cue.patch','voice-match-popularity.patch','voice-battery-lazy.patch','voice-clean-ui.patch','voice18-random-liked.patch']]  # exact voice18 apply order
-           for f2 in paths:
-            assert (root/f2).exists(), f2
-            subprocess.run(['git','apply',str(root/f2)],cwd=out/'core',check=True)
+           assert variant=='voicesort'
+           f2='patches/v270-core-voice-sort.patch'
+           assert (root/f2).exists(), f2
+           subprocess.run(['git','apply',str(root/f2)],cwd=out/'core',check=True)
            (out/'NOTICE-voice-listener.md').write_bytes((root/'NOTICE-voice-listener.md').read_bytes())
-          if variant in ('sort','voicesort'):
+          if variant in ('sort',):
            # Liked-sort update: liked-import patch (shared with voice) plus the autosort patch. No voice files.
            for f in ['patches/voice-liked-import.patch','patches/voice-liked-autosort.patch']:
             if variant=='voicesort' and f=='patches/voice-liked-import.patch': continue  # already in the voice set
@@ -101,25 +110,11 @@ jobs:
            p=out/'composeApp/src/commonMain/kotlin/com/maxrave/simpmusic/ui/screen/home/SettingScreen.kt';s=p.read_text()
            anchor='import simpmusic.composeapp.generated.resources.import_data\n';assert s.count(anchor)==1
            s=s.replace(anchor,anchor+'import simpmusic.composeapp.generated.resources.liked_sort_subtitle\nimport simpmusic.composeapp.generated.resources.liked_sort_title\n')
-           anchor='''                SettingItem(
-                              title = stringResource(Res.string.import_data),
-                              subtitle = stringResource(Res.string.import_playlists_from_other_apps),
-                              onClick = {
-                                  coroutineScope.launch {
-                                      importLauncher.launch()
-                                  }
-                              },
-                          )''';assert s.count(anchor)==1
-           s=s.replace(anchor,anchor+'''
-                          SettingItem(
-                              title = stringResource(Res.string.liked_sort_title),
-                              subtitle = stringResource(Res.string.liked_sort_subtitle),
-                              onClick = {
-                                  coroutineScope.launch {
-                                      viewModel.sortLikedSongsIntoBuckets()
-                                  }
-                              },
-                          )''');p.write_text(s)
+           import re as _re
+           m=_re.search(r'( *)SettingItem\(\n *title = stringResource\(Res\.string\.import_data\),\n(?:.*\n)*?\1\)\n',s);assert m and len(_re.findall(r'title = stringResource\(Res\.string\.import_data\),',s))==1
+           ind=m.group(1)
+           item=(ind+'SettingItem(\n'+ind+'    title = stringResource(Res.string.liked_sort_title),\n'+ind+'    subtitle = stringResource(Res.string.liked_sort_subtitle),\n'+ind+'    onClick = {\n'+ind+'        coroutineScope.launch {\n'+ind+'            viewModel.sortLikedSongsIntoBuckets()\n'+ind+'        }\n'+ind+'    },\n'+ind+')\n')
+           s=s[:m.end()]+item+s[m.end():];p.write_text(s)
            p=out/'composeApp/src/commonMain/kotlin/com/maxrave/simpmusic/viewModel/SettingsViewModel.kt';s=p.read_text()
            anchor='import simpmusic.composeapp.generated.resources.backup_create_failed\n';assert s.count(anchor)==1
            s=s.replace(anchor,anchor+'import simpmusic.composeapp.generated.resources.liked_sort_done\nimport simpmusic.composeapp.generated.resources.liked_sort_failed\n')
@@ -153,9 +148,9 @@ jobs:
           assert s.count('assertEquals("SAPISID=domain; music=include", result.cookie)')==1
           s=s.replace('assertEquals("SAPISID=domain; music=include", result.cookie)','assertEquals("music=include; SAPISID=domain", result.cookie)');p.write_text(s)
           # Corresponding source is delivered with each APK. Private song packs are not inputs.
-          (out/'PERSONAL-UPDATE-NOTES.md').write_text('''# Personal SimpMusic 2.6.0 update
-          Upstream source: maxrave-dev/SimpMusic 140673ab2f2b83d5a2264d3a5f51f1dce3ab6b05
-          Core source: maxrave-dev/core 8413a257cbe45d102a9f101f2760e35b549e4d9e
+          (out/'PERSONAL-UPDATE-NOTES.md').write_text('''# Personal SimpMusic 2.7.0 update
+          Upstream source: maxrave-dev/SimpMusic 30a8614ab5849f0d7f33b29b8292c04a532d5898
+          Core source: maxrave-dev/core 36db877b583bd262f70d716bb5db81366c9dd256
           Variant: '''+variant+'''
           Update compatibility and dependency changes by Arhaan Ansari.
           Same personal .dev application ID and signing configuration; Commons IO 2.22.0.
@@ -174,12 +169,12 @@ jobs:
           p=out/'core/data/src/jvmTest/kotlin/com/maxrave/data/librarysync/SyncSupportTest.kt';s=p.read_text();assert s.count('value: String = ON')==1
           s=s.replace('value: String = ON','value: String? = ON');p.write_text(s)
           # Exercise Room's real generated 27->28 migration on a file created from the published v27 schema.
-          schema=json.loads((out/'core/data/schemas/com.maxrave.data.db.MusicDatabase/27.json').read_text())['database']
+          schema=json.loads((out/'core/data/schemas/com.maxrave.data.db.MusicDatabase/28.json').read_text())['database']
           sql=[]
           for t in schema['entities']:
            sql.append(t['createSql'].replace('${TABLE_NAME}',t['tableName']))
            for idx in t.get('indices',[]):sql.append(idx['createSql'].replace('${TABLE_NAME}',t['tableName']).replace('${INDEX_NAME}',idx['name']))
-          sql+=schema['setupQueries'];sql+=['PRAGMA user_version=27',"INSERT INTO song(videoId,duration,durationSeconds,isAvailable,isExplicit,likeStatus,title,videoType,liked,totalPlayTime,downloadState,favoriteAt,inLibrary) VALUES('migration-kept','3:00',180,1,0,'LIKE','Kept liked download','MUSIC',1,123,3,1700000000000,1)"]
+          sql+=schema['setupQueries'];sql+=['PRAGMA user_version=28',"INSERT INTO song(videoId,duration,durationSeconds,isAvailable,isExplicit,likeStatus,title,videoType,liked,totalPlayTime,downloadState,favoriteAt,inLibrary) VALUES('migration-kept','3:00',180,1,0,'LIKE','Kept liked download','MUSIC',1,123,3,1700000000000,1)"]
           # Dollar escape is required in Kotlin normal strings; schema placeholders were replaced above.
           def kt(x):return json.dumps(x).replace('$','\\$')
           body='\n'.join('                db.execSQL('+kt(x)+')' for x in sql)
@@ -194,7 +189,7 @@ jobs:
           import kotlin.test.assertEquals
           import kotlin.test.assertNotNull
           class PersonalUpdateMigrationTest {
-              @Test fun actualGenerated27To28KeepsLikedDownload() = runBlocking {
+              @Test fun actualGenerated28To29KeepsLikedDownload() = runBlocking {
                   val folder=Files.createTempDirectory("simpmusic-migration-").toFile()
                   val file=folder.resolve("old27.db")
                   try {
@@ -213,7 +208,7 @@ jobs:
                       } finally { upgraded.close() }
                       BundledSQLiteDriver().open(file.absolutePath).use { db ->
                           db.prepare("PRAGMA user_version").use { row ->
-                              check(row.step());assertEquals(28L,row.getLong(0))
+                              check(row.step());assertEquals(29L,row.getLong(0))
                           }
                           db.prepare("PRAGMA integrity_check").use { row ->
                               check(row.step());assertEquals("ok",row.getText(0))
@@ -324,10 +319,10 @@ jobs:
           APK=$(find prepared/androidApp/build/outputs/apk -name '*arm64-v8a*.apk' | head -1)
           test -n "$APK"
           mkdir -p deliver
-          OUT="deliver/SimpMusic-2.6.0-${VARIANT}-arm64.apk"
+          OUT="deliver/SimpMusic-2.7.0-${VARIANT}-arm64.apk"
           cp "$APK" "$OUT"
           X86=$(find prepared/androidApp/build/outputs/apk -name '*x86_64*.apk' | head -1)
-          if [ -n "$X86" ]; then cp "$X86" "deliver/SimpMusic-2.6.0-${VARIANT}-x86_64-emulator-only.apk"; fi
+          if [ -n "$X86" ]; then cp "$X86" "deliver/SimpMusic-2.7.0-${VARIANT}-x86_64-emulator-only.apk"; fi
           "$BT/aapt" dump badging "$OUT" | tee deliver/identity.txt
           grep -q "package: name='com.maxrave.simpmusic.dev'" deliver/identity.txt
           if grep -q 'application-debuggable' deliver/identity.txt; then exit 1; fi
@@ -339,7 +334,7 @@ jobs:
             grep -q "versionCode='68'" deliver/identity.txt
             if grep -q 'assets/kws/' deliver/zip-list.txt; then echo 'Unexpected voice model in sort'; exit 1; fi
           elif [ "$VARIANT" = voicesort ]; then
-            grep -q "versionCode='69'" deliver/identity.txt
+            grep -q "versionCode='70'" deliver/identity.txt
             grep 'assets/kws/tokens.txt' deliver/zip-list.txt
             grep 'assets/model-en-us/uuid' deliver/zip-list.txt
           else
@@ -353,12 +348,12 @@ jobs:
           sha256sum "$OUT" | tee deliver/SHA256SUMS.txt
           cp prepared/PERSONAL-UPDATE-NOTES.md deliver/
           # Full corresponding modified source and native/model assets, no signing key or credentials.
-          tar --exclude='.git' --exclude='build' --exclude='.gradle' --exclude='.kotlin' -czf "deliver/SimpMusic-2.6.0-${VARIANT}-source.tar.gz" -C prepared .
-          sha256sum "deliver/SimpMusic-2.6.0-${VARIANT}-source.tar.gz" >> deliver/SHA256SUMS.txt
+          tar --exclude='.git' --exclude='build' --exclude='.gradle' --exclude='.kotlin' -czf "deliver/SimpMusic-2.7.0-${VARIANT}-source.tar.gz" -C prepared .
+          sha256sum "deliver/SimpMusic-2.7.0-${VARIANT}-source.tar.gz" >> deliver/SHA256SUMS.txt
       - name: Upload verified APK, source and test reports
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: simpmusic-260-${{ matrix.variant }}
+          name: simpmusic-270-${{ matrix.variant }}
           path: |
             deliver/
             prepared/core/data/build/reports/tests/
