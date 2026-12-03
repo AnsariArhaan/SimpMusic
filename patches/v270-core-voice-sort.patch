@@ -1377,7 +1377,7 @@ index 0000000..cfb40d9
 +   See the License for the specific language governing permissions and
 +   limitations under the License.
 diff --git a/media/media3/src/main/java/com/maxrave/media3/service/callback/SimpleMediaSessionCallback.kt b/media/media3/src/main/java/com/maxrave/media3/service/callback/SimpleMediaSessionCallback.kt
-index 6e125c4..226d3d2 100644
+index 6e125c4..1906152 100644
 --- a/media/media3/src/main/java/com/maxrave/media3/service/callback/SimpleMediaSessionCallback.kt
 +++ b/media/media3/src/main/java/com/maxrave/media3/service/callback/SimpleMediaSessionCallback.kt
 @@ -51,6 +51,8 @@ import com.maxrave.domain.utils.connectArtists
@@ -1501,7 +1501,7 @@ index 6e125c4..226d3d2 100644
 +                    localPlaylistRepository
 +                        .getAllLocalPlaylists()
 +                        .first()
-+                        .flatMap { p -> runCatching { localPlaylistRepository.getListTrackVideoId(p.id) }.getOrDefault(emptyList()) }
++                        .flatMap { p -> runCatching { localPlaylistRepository.getFullPlaylistTracks(p.id).map { it.videoId } }.getOrDefault(emptyList()) }
 +                        .toSet()
 +                }.getOrDefault(emptySet())
 +            fun popWith(viewsOf: (VoiceTitleMatcher.Cand) -> Long?) =
