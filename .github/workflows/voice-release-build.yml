@@ -1,4 +1,4 @@
-name: Build 2.8.0 plain personal base
+name: Build 2.8.0 plain personal base (stock upstream, no voice)
 on:
   workflow_dispatch:
   push:
