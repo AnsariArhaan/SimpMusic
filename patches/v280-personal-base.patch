@@ -1,0 +1,71 @@
+diff --git a/androidApp/build.gradle.kts b/androidApp/build.gradle.kts
+index 5ad5a8f..6a9cc97 100644
+--- a/androidApp/build.gradle.kts
++++ b/androidApp/build.gradle.kts
+@@ -85,10 +85,22 @@ android {
+         }
+     }
+ 
++    signingConfigs {
++        create("personal") {
++            storeFile = System.getenv("SIGN_STORE_FILE")?.let { file(it) }
++            storePassword = System.getenv("SIGN_STORE_PASSWORD")
++            keyAlias = System.getenv("SIGN_KEY_ALIAS")
++            keyPassword = System.getenv("SIGN_KEY_PASSWORD")
++        }
++    }
++
+     buildTypes {
+         release {
+             isMinifyEnabled = true
+             isShrinkResources = true
++            applicationIdSuffix = ".dev"
++            versionNameSuffix = "-plain"
++            signingConfig = signingConfigs.getByName("personal")
+             proguardFiles(
+                 getDefaultProguardFile("proguard-android-optimize.txt"),
+                 "proguard-rules.pro",
+diff --git a/androidApp/src/main/java/com/maxrave/simpmusic/MainActivity.kt b/androidApp/src/main/java/com/maxrave/simpmusic/MainActivity.kt
+index ccbcbb7..ad742f8 100644
+--- a/androidApp/src/main/java/com/maxrave/simpmusic/MainActivity.kt
++++ b/androidApp/src/main/java/com/maxrave/simpmusic/MainActivity.kt
+@@ -275,7 +275,6 @@ class MainActivity : AppCompatActivity() {
+         }
+         viewModel.getLocation()
+ 
+-        if (!BuildConfig.DEBUG) viewModel.checkOfficialBuild(packageName, signingCertSha256())
+         setContent {
+             App(viewModel)
+         }
+diff --git a/gradle.properties b/gradle.properties
+index 7835398..36e2938 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -29,4 +29,4 @@ android.r8.strictFullModeForKeepRules=false
+ android.r8.optimizedResourceShrinking=false
+ kotlin.native.binary.enableReleaseBinaryCache=true
+ kotlin.internal.native.enableReleaseBinaryCache=true
+-isFullBuild=true
++isFullBuild=false
+diff --git a/gradle/libs.versions.toml b/gradle/libs.versions.toml
+index 3fd0cc9..b6cffed 100644
+--- a/gradle/libs.versions.toml
++++ b/gradle/libs.versions.toml
+@@ -1,7 +1,7 @@
+ [versions]
+ # App version
+ version-name = "2.8.0"
+-version-code = "65"
++version-code = "71"
+ 
+ android = "9.5.3"
+ kotlin = "2.5.0"
+@@ -94,7 +94,7 @@ material = "1.14.0"
+ osdetector = "1.7.3"
+ tray = "2.1.7"
+ nucleus-notification = "3.0.6"
+-commonsIo = "2.5"
++commonsIo = "2.22.0"
+ packagedeps = "0.2.5"
+ conveyor = "2.0"
+ # QR codes (Login sync, Listen Together): encode + decode on both platforms, and the Android scanner's camera
